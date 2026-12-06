@@ -581,13 +581,13 @@ def _solve_multigroup_eigenvalue(
         flux = -flux
     flux /= max(float(np.mean(flux)), 1e-30)
     source = fission_matrix @ flux / k_eff
-    residual = float(
-        np.linalg.norm(matrix @ flux - source, ord=np.inf) / max(np.linalg.norm(source, ord=np.inf), 1e-30)
+    residual = float(np.linalg.norm(matrix @ flux - source, ord=np.inf)) / max(
+        float(np.linalg.norm(source, ord=np.inf)), 1e-30
     )
     if not math.isfinite(residual) or residual > residual_tolerance or np.any(flux < -residual_tolerance):
         raise RuntimeError(f"Diffusion eigenproblem failed residual acceptance: {residual}.")
     power_by_node = _power_by_node(flux, nu_fission, node_count, group_count)
-    power_shape = power_by_node / max(np.mean(power_by_node), 1.0e-16)
+    power_shape = power_by_node / max(float(np.mean(power_by_node)), 1.0e-16)
     adjoint = np.linalg.solve(matrix.T, np.tile(nu_fission, node_count))
     adjoint = np.maximum(adjoint, 0.0)
     adjoint_by_node = np.array(
@@ -608,7 +608,7 @@ def _solve_multigroup_eigenvalue(
         },
         "method": method,
         "k_eff": float(k_eff),
-        "dominance_proxy": float(np.linalg.norm(flux, ord=2) / max(np.linalg.norm(source, ord=2), 1.0e-16)),
+        "dominance_proxy": float(np.linalg.norm(flux, ord=2)) / max(float(np.linalg.norm(source, ord=2)), 1.0e-16),
         "power_shape": [_round_float(value) for value in power_shape.tolist()],
         "adjoint_weighted_importance": [_round_float(value) for value in importance.tolist()],
     }
@@ -808,8 +808,8 @@ def _solve_ring_advection_diffusion_decay(
         inventory = np.linalg.solve(matrix, production)
     except np.linalg.LinAlgError as exc:
         raise RuntimeError("Ring steady system has no unique solution.") from exc
-    residual = float(
-        np.linalg.norm(matrix @ inventory - production, ord=np.inf) / max(np.linalg.norm(production, ord=np.inf), 1e-30)
+    residual = float(np.linalg.norm(matrix @ inventory - production, ord=np.inf)) / max(
+        float(np.linalg.norm(production, ord=np.inf)), 1e-30
     )
     loss = float(np.dot(decay_constant_s + removal, inventory))
     balance = abs(float(production.sum()) - loss) / max(float(production.sum()), 1e-30)
