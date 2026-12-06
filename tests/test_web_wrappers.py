@@ -77,3 +77,34 @@ def test_invalid_or_failed_start_never_launches_docker(tmp_path, args, existing,
     result, calls = invoke(tmp_path, args, existing=existing, fail_npm=fail)
     assert result.returncode != 0
     assert all(call[0] != "docker" for call in calls)
+
+
+def test_run_tests_wrapper_normalizes_windows_backslash_paths(tmp_path):
+    shutil.copytree(REPO / "scripts", tmp_path / "scripts")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_flow.py").write_text("# stub\n", encoding="utf-8")
+    capture = tmp_path / "calls.ndjson"
+    harness = tmp_path / "harness_tests.ps1"
+    harness.write_text(
+        """
+$ErrorActionPreference = 'Stop'
+function global:docker {
+    ConvertTo-Json -Compress -InputObject @('docker', $args) | Add-Content $env:AUDIT_CAPTURE
+    $global:LASTEXITCODE = 0
+}
+try { & (Join-Path $PSScriptRoot 'scripts/Run-Tests.ps1') '.\\tests\\test_flow.py' 'tests\\test_geometry.py::test_pin' '-k' 'darcy\\flow' '-q'; exit $LASTEXITCODE } catch { Write-Host $_; exit 1 }
+""",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "AUDIT_CAPTURE": str(capture)}
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1
+    docker_args = calls[0][1]
+    assert docker_args[-5:] == ["tests/test_flow.py", "tests/test_geometry.py::test_pin", "-k", "darcy\\flow", "-q"]

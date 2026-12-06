@@ -74,7 +74,7 @@ def build_reduced_order_flow_summary(
     )
 
     active_channel_records: list[dict[str, Any]] = []
-    variant_rollups: dict[str, dict[str, float | int | str]] = {}
+    variant_rollups: dict[str, dict[str, Any]] = {}
     for channel in active_channels:
         weight = _allocation_weight(channel, allocation_rule, core_model["family_split_weights"])
         mass_flow_fraction = weight / total_weight if total_weight > 0.0 else 0.0

@@ -189,21 +189,6 @@ Characterization tests are a hard prerequisite. Also missing: tests for
 - No `py.typed`. Most modules have no docstring; `config.py` is ~1,050 LOC with
   one.
 
-### 12. SciPy is declared required but treated as optional
-
-`pyproject.toml` lists `scipy>=1.12` under `dependencies`, and
-`requirements.lock` pins it, so every supported install has it. But
-`depletion/matrix.py` wraps the import in `except Exception` and sets
-`scipy_sparse = None`, then branches on that at four sites and reports a
-`numpy_dense_expm_fallback` backend. That fallback is unreachable in any
-supported install, and no test exercises it -- the one occurrence of the label
-outside the module is a hardcoded string in a synthetic web fixture.
-
-Pick one: move SciPy to an optional extra and keep the fallback, or keep it
-required and delete the fallback, the branches and the `except Exception`
-import swallow (which rule 6 bans anyway; at minimum it should be
-`except ImportError`).
-
 ## Decisions owed by the maintainer
 
 1. **Quota/rate-limit subsystem** (~330 LOC in `permissions.py` plus the Admin
@@ -242,5 +227,6 @@ For context, so these are not re-proposed:
   dev-tooling tail, `scripts/dev_preview_server.py`,
   `docker-compose.openmc.yml`, the GPU viability experiment tree, five
   consumer-free functions, and two dead config fossils.
+- Removed the dead `numpy_dense_expm_fallback` branch and `except Exception:` SciPy guard in `depletion/matrix.py`; depletion now assembles sparse CSR directly via COO triplets and prebuilds the augmented `expm_multiply` operator.
 - Purged 15 MB of 2022 archive solver scratch and rewrote `.gitignore`,
   including anchoring the stray-solver-output patterns to the repository root.

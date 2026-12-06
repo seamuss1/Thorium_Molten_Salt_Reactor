@@ -5,7 +5,15 @@ from typing import Any
 
 import numpy as np
 
-from thorium_reactor.precursors import normalize_loop_segments, normalize_precursor_groups
+from thorium_reactor.flow.properties import darcy_friction_factor as _darcy_friction_factor
+from thorium_reactor.precursors import (
+    estimate_external_loop_residence_time,
+    normalize_loop_segments,
+    normalize_precursor_groups,
+)
+from thorium_reactor.precursors import (
+    finite_float_or_default as _finite_float_or_default,
+)
 
 PHYSICS_CORE_MODEL = "one_way_diffusion_screening_core_v2"
 FINITE_VOLUME_TH_MODEL = "one_dimensional_finite_volume_loop"
@@ -573,13 +581,13 @@ def _solve_multigroup_eigenvalue(
         flux = -flux
     flux /= max(float(np.mean(flux)), 1e-30)
     source = fission_matrix @ flux / k_eff
-    residual = float(
-        np.linalg.norm(matrix @ flux - source, ord=np.inf) / max(np.linalg.norm(source, ord=np.inf), 1e-30)
+    residual = float(np.linalg.norm(matrix @ flux - source, ord=np.inf)) / max(
+        float(np.linalg.norm(source, ord=np.inf)), 1e-30
     )
     if not math.isfinite(residual) or residual > residual_tolerance or np.any(flux < -residual_tolerance):
         raise RuntimeError(f"Diffusion eigenproblem failed residual acceptance: {residual}.")
     power_by_node = _power_by_node(flux, nu_fission, node_count, group_count)
-    power_shape = power_by_node / max(np.mean(power_by_node), 1.0e-16)
+    power_shape = power_by_node / max(float(np.mean(power_by_node)), 1.0e-16)
     adjoint = np.linalg.solve(matrix.T, np.tile(nu_fission, node_count))
     adjoint = np.maximum(adjoint, 0.0)
     adjoint_by_node = np.array(
@@ -600,7 +608,7 @@ def _solve_multigroup_eigenvalue(
         },
         "method": method,
         "k_eff": float(k_eff),
-        "dominance_proxy": float(np.linalg.norm(flux, ord=2) / max(np.linalg.norm(source, ord=2), 1.0e-16)),
+        "dominance_proxy": float(np.linalg.norm(flux, ord=2)) / max(float(np.linalg.norm(source, ord=2)), 1.0e-16),
         "power_shape": [_round_float(value) for value in power_shape.tolist()],
         "adjoint_weighted_importance": [_round_float(value) for value in importance.tolist()],
     }
@@ -800,8 +808,8 @@ def _solve_ring_advection_diffusion_decay(
         inventory = np.linalg.solve(matrix, production)
     except np.linalg.LinAlgError as exc:
         raise RuntimeError("Ring steady system has no unique solution.") from exc
-    residual = float(
-        np.linalg.norm(matrix @ inventory - production, ord=np.inf) / max(np.linalg.norm(production, ord=np.inf), 1e-30)
+    residual = float(np.linalg.norm(matrix @ inventory - production, ord=np.inf)) / max(
+        float(np.linalg.norm(production, ord=np.inf)), 1e-30
     )
     loss = float(np.dot(decay_constant_s + removal, inventory))
     balance = abs(float(production.sum()) - loss) / max(float(production.sum()), 1e-30)
@@ -836,7 +844,7 @@ def _decay_heat_precursor_summary(
             {"name": "long_lived", "decay_constant_s": 0.00045, "yield_fraction": 0.20},
         ]
     )
-    group_results = []
+    group_results: list[dict[str, Any]] = []
     total_source = 0.0
     core_source = 0.0
     cell_decay_heat_sources = [0.0 for _ in cells]
@@ -920,12 +928,11 @@ def _dominant_loop_decay_heat_segment(segment_source_fractions: list[dict[str, A
     loop_segments = [segment for segment in segment_source_fractions if segment.get("region") != "core"]
     if not loop_segments:
         return {}
-    return dict(
-        max(
-            loop_segments,
-            key=lambda segment: float(segment.get("decay_heat_source_fraction", 0.0)),
-        )
+    best = max(
+        loop_segments,
+        key=lambda segment: float(segment.get("decay_heat_source_fraction", 0.0)),
     )
+    return dict(best)
 
 
 def _cell_inventory_report(
@@ -1091,39 +1098,6 @@ def _index(node: int, group: int, group_count: int) -> int:
     return node * group_count + group
 
 
-def _scatter_source(flux: np.ndarray, scatter: np.ndarray, node_count: int, group_count: int) -> np.ndarray:
-    source = np.zeros(node_count * group_count, dtype=float)
-    for node in range(node_count):
-        local_flux = flux[_index(node, 0, group_count) : _index(node + 1, 0, group_count)]
-        local_source = scatter.T @ local_flux
-        source[_index(node, 0, group_count) : _index(node + 1, 0, group_count)] = local_source
-    return source
-
-
-def _fission_source(
-    flux: np.ndarray,
-    nu_fission: np.ndarray,
-    chi: np.ndarray,
-    node_count: int,
-    group_count: int,
-) -> np.ndarray:
-    source = np.zeros(node_count * group_count, dtype=float)
-    for node in range(node_count):
-        local_flux = flux[_index(node, 0, group_count) : _index(node + 1, 0, group_count)]
-        fission = float(np.dot(nu_fission, local_flux))
-        source[_index(node, 0, group_count) : _index(node + 1, 0, group_count)] = chi * fission
-    return source
-
-
-def _total_fission_source(flux: np.ndarray, nu_fission: np.ndarray, node_count: int, group_count: int) -> float:
-    return float(
-        sum(
-            np.dot(nu_fission, flux[_index(node, 0, group_count) : _index(node + 1, 0, group_count)])
-            for node in range(node_count)
-        )
-    )
-
-
 def _power_by_node(flux: np.ndarray, nu_fission: np.ndarray, node_count: int, group_count: int) -> np.ndarray:
     return np.array(
         [
@@ -1138,14 +1112,6 @@ def _core_porosity(config: Any, active_volume_m3: float, core_length_m: float) -
     core_radius_m = max(float(config.geometry.get("core_radius", 100.0)) * 0.01, 0.01)
     gross_volume_m3 = math.pi * core_radius_m * core_radius_m * max(core_length_m, 0.01)
     return max(0.01, min(0.85, active_volume_m3 / max(gross_volume_m3, 1.0e-12)))
-
-
-def _darcy_friction_factor(reynolds: float) -> float:
-    if reynolds <= 0.0:
-        return 0.0
-    if reynolds < 2300.0:
-        return 64.0 / reynolds
-    return 0.3164 / (reynolds**0.25)
 
 
 def _pump_curve(
@@ -1199,18 +1165,69 @@ def _heat_exchanger_fv_summary(
     hot_leg_temp_c: float,
     cold_leg_temp_c: float,
 ) -> dict[str, Any]:
-    hx = summary.get("primary_system", {}).get("heat_exchanger", {})
-    area_m2 = float(hx.get("required_area_m2", config.reactor.get("primary_heat_exchanger_area_m2", 1.0)))
-    u_w_m2k = float(hx.get("estimated_clean_u_w_m2k", 900.0))
+    raw_primary_sys = summary.get("primary_system", {})
+    primary_sys = raw_primary_sys if isinstance(raw_primary_sys, dict) else {}
+    raw_hx = primary_sys.get("heat_exchanger", {})
+    hx = raw_hx if isinstance(raw_hx, dict) else {}
+    area_m2 = _finite_float_or_default(
+        hx.get("required_area_m2"),
+        _finite_float_or_default(config.reactor.get("primary_heat_exchanger_area_m2"), 1.0),
+    )
+    u_w_m2k = 900.0
+    for candidate in (
+        hx.get("effective_u_w_m2k"),
+        hx.get("overall_u_w_m2k"),
+        hx.get("estimated_clean_u_w_m2k"),
+        config.reactor.get("steam_generator_overall_u_w_m2k"),
+    ):
+        parsed = _finite_float_or_default(candidate, 0.0)
+        if parsed > 0.0:
+            u_w_m2k = parsed
+            break
+
+    hx_hot_inlet_c = _finite_float_or_default(hx.get("primary_inlet_mixed_temp_c"), hot_leg_temp_c)
+    hx_mass_flow_kg_s = _finite_float_or_default(primary_sys.get("primary_mass_flow_kg_s"), mass_flow_kg_s)
+    raw_salt_props = primary_sys.get("salt_properties", {})
+    salt_props = raw_salt_props if isinstance(raw_salt_props, dict) else {}
+    hx_cp_j_kgk = _finite_float_or_default(salt_props.get("cp_j_kgk"), cp_j_kgk)
+    secondary_inlet_c = _finite_float_or_default(
+        hx.get("secondary_inlet_temp_c"),
+        _finite_float_or_default(config.reactor.get("secondary_inlet_temp_c"), cold_leg_temp_c - 120.0),
+    )
+
+    c_h = max(hx_mass_flow_kg_s * hx_cp_j_kgk, 0.0)
+    secondary_mass_flow = _finite_float_or_default(hx.get("secondary_mass_flow_kg_s"), 0.0)
+    raw_secondary_side = hx.get("secondary_hx_side", {})
+    secondary_side = raw_secondary_side if isinstance(raw_secondary_side, dict) else {}
+    raw_secondary_props = secondary_side.get("properties", {})
+    secondary_props = raw_secondary_props if isinstance(raw_secondary_props, dict) else {}
+    secondary_cp = _finite_float_or_default(secondary_props.get("cp_j_kgk"), 0.0)
+    c_c = max(secondary_mass_flow * secondary_cp, 0.0)
+
+    if c_h > 0.0 and c_c > 0.0:
+        c_min = min(c_h, c_c)
+        c_max = max(c_h, c_c)
+        c_r = c_min / c_max
+    else:
+        c_min = max(c_h, 1.0)
+        c_r = 0.0
+
     ua_w_k = max(area_m2 * u_w_m2k, 0.0)
-    capacity_w_k = max(mass_flow_kg_s * cp_j_kgk, 1.0)
-    ntu = ua_w_k / capacity_w_k
-    effectiveness = 1.0 - math.exp(-ntu)
-    rejected_mw = capacity_w_k * max(hot_leg_temp_c - cold_leg_temp_c, 0.0) * effectiveness / 1.0e6
+    ntu = ua_w_k / max(c_min, 1.0)
+    if c_r <= 0.0:
+        effectiveness = 1.0 - math.exp(-ntu)
+    elif abs(1.0 - c_r) < 1.0e-9:
+        effectiveness = ntu / (1.0 + ntu)
+    else:
+        exp_term = math.exp(-ntu * (1.0 - c_r))
+        effectiveness = (1.0 - exp_term) / (1.0 - c_r * exp_term)
+    rejected_mw = (c_min * max(hx_hot_inlet_c - secondary_inlet_c, 0.0) * effectiveness / 1.0e6) if c_h > 0.0 else 0.0
     return {
         "model": "finite_volume_effectiveness_ntu",
         "area_m2": _round_float(area_m2),
         "overall_u_w_m2k": _round_float(u_w_m2k),
+        "capacity_ratio": _round_float(c_r),
+        "secondary_inlet_temp_c": _round_float(secondary_inlet_c),
         "ntu": _round_float(ntu),
         "effectiveness": _round_float(effectiveness),
         "estimated_rejected_power_mw": _round_float(rejected_mw),
@@ -1225,9 +1242,19 @@ def _flow_reversal_screen(
     resistive_pressure_pa: float,
     buoyancy_pressure_pa: float,
 ) -> list[dict[str, Any]]:
+    shutoff_head_m = float(pump_curve["shutoff_head_m"])
+    runout_flow_m3_s = float(pump_curve["runout_flow_m3_s"])
     screen = []
     for fraction in (1.0, 0.75, 0.5, 0.25, 0.0):
-        pump_pressure = _evaluate_pump_curve(pump_curve, nominal_flow_m3_s * fraction, density_kg_m3) * fraction
+        if fraction <= 0.0:
+            pump_pressure = 0.0
+        else:
+            pump_pressure = _evaluate_pump_curve_raw(
+                shutoff_head_m * fraction * fraction,
+                runout_flow_m3_s * fraction,
+                nominal_flow_m3_s * fraction,
+                density_kg_m3,
+            )
         resistance = resistive_pressure_pa * fraction * fraction
         margin = pump_pressure + buoyancy_pressure_pa - resistance
         screen.append(
@@ -1245,66 +1272,21 @@ def _estimate_external_loop_residence_time(
     summary: dict[str, Any],
     thermal_hydraulics: dict[str, Any],
 ) -> dict[str, Any]:
-    primary_system = summary.get("primary_system", {})
-    primary_system = primary_system if isinstance(primary_system, dict) else {}
-    reduced_order = summary.get("flow", {}).get("reduced_order", {})
-    active_flow = reduced_order.get("active_flow", {}) if isinstance(reduced_order, dict) else {}
-    primary_flow_m3_s = _finite_float_or_default(primary_system.get("primary_volumetric_flow_m3_s"), 0.0)
-    active_flow_m3_s = _finite_float_or_default(active_flow.get("total_volumetric_flow_m3_s"), 0.0)
-    flow_m3_s = primary_flow_m3_s if primary_flow_m3_s > 0.0 else active_flow_m3_s
-
-    inventory = primary_system.get("inventory", {})
-    fuel_salt = inventory.get("fuel_salt", {}) if isinstance(inventory, dict) else {}
-    total_fuel_salt_m3 = _finite_float_or_default(fuel_salt.get("total_m3"), 0.0)
-    active_salt_m3 = _finite_float_or_default(active_flow.get("total_salt_volume_cm3"), 0.0) * 1.0e-6
-    external_loop_m3 = max(total_fuel_salt_m3 - active_salt_m3, 0.0)
-    if external_loop_m3 > 0.0 and flow_m3_s > 0.0:
-        return {
-            "residence_time_s": external_loop_m3 / flow_m3_s,
-            "basis": "fuel_salt_inventory_minus_active_core_volume_over_primary_flow",
-        }
-
-    pipe_residence_s = _pipe_loop_residence_time_s(primary_system.get("loop_segments"))
-    if pipe_residence_s > 0.0:
-        return {
-            "residence_time_s": pipe_residence_s,
-            "basis": "primary_system_pipe_segment_volume_over_local_flow",
-        }
-
     core_nodes = thermal_hydraulics.get("axial_nodes", [])
+    core_residence_s = 0.0
     if isinstance(core_nodes, list):
         core_residence_s = sum(
             float(node.get("cell_length_m", 0.1)) / max(float(node.get("velocity_m_s", 0.0)), 1.0e-6)
             for node in core_nodes
             if isinstance(node, dict)
         )
-        if core_residence_s > 0.0:
-            return {
-                "residence_time_s": max(core_residence_s * 4.0, 0.2),
-                "basis": "core_residence_time_scaled_fallback",
-            }
-
-    return {
-        "residence_time_s": 4.0,
-        "basis": "legacy_default_fallback",
-    }
-
-
-def _pipe_loop_residence_time_s(raw_segments: Any) -> float:
-    if not isinstance(raw_segments, list):
-        return 0.0
-    residence_s = 0.0
-    for segment in raw_segments:
-        if not isinstance(segment, dict):
-            continue
-        flow_m3_s = _finite_float_or_default(segment.get("volumetric_flow_m3_s"), 0.0)
-        length_m = _finite_float_or_default(segment.get("length_m"), 0.0)
-        diameter_m = _finite_float_or_default(segment.get("inner_diameter_m"), 0.0)
-        if flow_m3_s <= 0.0 or length_m <= 0.0 or diameter_m <= 0.0:
-            continue
-        volume_m3 = math.pi * (0.5 * diameter_m) ** 2 * length_m
-        residence_s += volume_m3 / flow_m3_s
-    return residence_s
+    return estimate_external_loop_residence_time(
+        summary,
+        core_residence_time_s=core_residence_s,
+        fallback_scale=4.0,
+        fallback_floor_s=0.2,
+        default_residence_s=4.0,
+    )
 
 
 def _cleanup_rate_s(config: Any, summary: dict[str, Any]) -> float:
@@ -1343,15 +1325,3 @@ def _physics_core_checks(
 
 def _round_float(value: float) -> float:
     return round(float(value), 6)
-
-
-def _finite_float_or_default(value: Any, default: float) -> float:
-    if value is None:
-        return float(default)
-    try:
-        result = float(value)
-    except (TypeError, ValueError):
-        return float(default)
-    if not math.isfinite(result):
-        return float(default)
-    return result

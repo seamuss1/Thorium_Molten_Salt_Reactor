@@ -11,6 +11,9 @@ from thorium_reactor.flow.properties import (
     evaluate_primary_coolant_properties,
     evaluate_secondary_coolant_properties,
 )
+from thorium_reactor.flow.properties import (
+    darcy_friction_factor as _darcy_friction_factor,
+)
 from thorium_reactor.transient import build_depletion_assumptions
 
 GRAVITY_M_S2 = 9.80665
@@ -2164,14 +2167,6 @@ def _log_mean_temperature_difference(delta_hot_c: float, delta_cold_c: float) ->
     if math.isclose(delta_hot_c, delta_cold_c, rel_tol=1.0e-9, abs_tol=1.0e-9):
         return delta_hot_c
     return (delta_hot_c - delta_cold_c) / math.log(delta_hot_c / delta_cold_c)
-
-
-def _darcy_friction_factor(reynolds_number: float) -> float:
-    if reynolds_number <= 0.0:
-        return 0.0
-    if reynolds_number < 2300.0:
-        return 64.0 / reynolds_number
-    return 0.3164 / (reynolds_number**0.25)
 
 
 def _round_float(value: float) -> float:

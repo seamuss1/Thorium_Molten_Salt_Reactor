@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -9,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from thorium_reactor.paths import write_npz_with_sidecars
 from thorium_reactor.precursors import normalize_precursor_groups
 
 FINITE_VOLUME_TRANSPORT_MODEL = "native_rz_finite_volume_ssprk3_v2"
@@ -93,6 +93,44 @@ class TransportResult:
     summary: dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class _RZOperatorGeometry:
+    volumes: np.ndarray
+    axial_dz: np.ndarray
+    radial_dr: np.ndarray
+    radial_shell_areas: np.ndarray
+    radial_face_conductance_per_diff: np.ndarray
+    axial_face_conductance_per_diff: np.ndarray
+
+
+def _build_operator_geometry(mesh: RZStructuredMesh) -> _RZOperatorGeometry:
+    radial_edges = mesh.radial_edges_m
+    axial_edges = mesh.axial_edges_m
+    axial_dz = np.diff(axial_edges)
+    radial_dr = np.diff(radial_edges)
+    radial_shell_areas = np.pi * (radial_edges[1:] ** 2 - radial_edges[:-1] ** 2)
+    volumes = axial_dz[:, None] * radial_shell_areas[None, :]
+    if mesh.radial_cells > 1:
+        r_face = radial_edges[1:-1]
+        dr_center = 0.5 * (radial_dr[:-1] + radial_dr[1:])
+        radial_conductance = 2.0 * np.pi * axial_dz[:, None] * (r_face / dr_center)[None, :]
+    else:
+        radial_conductance = np.empty((mesh.axial_cells, 0), dtype=float)
+    if mesh.axial_cells > 1:
+        dz_center = 0.5 * (axial_dz[:-1] + axial_dz[1:])
+        axial_conductance = radial_shell_areas[None, :] / dz_center[:, None]
+    else:
+        axial_conductance = np.empty((0, mesh.radial_cells), dtype=float)
+    return _RZOperatorGeometry(
+        volumes=volumes,
+        axial_dz=axial_dz,
+        radial_dr=radial_dr,
+        radial_shell_areas=radial_shell_areas,
+        radial_face_conductance_per_diff=radial_conductance,
+        axial_face_conductance_per_diff=axial_conductance,
+    )
+
+
 def build_rz_mesh(
     config: Any | None = None,
     *,
@@ -162,12 +200,16 @@ def solve_transport_fields(
         raise ValueError("Transport diffusion, cleanup and floor must be non-negative; tolerance must be positive.")
     if any(not math.isfinite(spec.decay_constant_s) or spec.decay_constant_s < 0 for spec in field_specs):
         raise ValueError("Decay constants must be finite and non-negative.")
+    decay_vector = np.array([max(spec.decay_constant_s, 0.0) for spec in field_specs], dtype=float)
+    reaction_vector = decay_vector + max(cleanup_rate_s, 0.0)
+    operator_geom = _build_operator_geometry(mesh)
     stable_dt = _stable_time_step(
         mesh,
         cfl=0.9,
         velocity_z_m_s=velocity_z_m_s,
         diffusion_coefficient_m2_s=diffusion_coefficient_m2_s,
-        reaction_rate_s=max(spec.decay_constant_s for spec in field_specs) + cleanup_rate_s,
+        reaction_rate_s=float(np.max(reaction_vector)),
+        operator_geom=operator_geom,
     )
     effective_dt = min(time_step_s, stable_dt)
 
@@ -187,8 +229,9 @@ def solve_transport_fields(
 
     if not np.all(np.isfinite(fields)) or not np.all(np.isfinite(source)) or np.any(fields < 0) or np.any(source < 0):
         raise ValueError("Initial fields and sources must be finite and non-negative.")
-    volumes = mesh.cell_volumes_m3
+    volumes = operator_geom.volumes
     initial_inventory = _field_masses(fields, volumes)
+    source_mass_rate = _field_masses(source, volumes)
     source_integral = np.zeros(len(field_specs), dtype=float)
     decay_integral = np.zeros(len(field_specs), dtype=float)
     cleanup_integral = np.zeros(len(field_specs), dtype=float)
@@ -206,19 +249,20 @@ def solve_transport_fields(
             fields,
             dt,
             mesh,
-            field_specs,
+            operator_geom,
+            reaction_vector,
             source,
             velocity_z_m_s=velocity_z_m_s,
             diffusion_coefficient_m2_s=diffusion_coefficient_m2_s,
-            cleanup_rate_s=cleanup_rate_s,
             positivity_floor=positivity_floor,
         )
         # SSP-RK3 Butcher weights for RHS evaluations at u0, u1, u2.
-        source_integral += _field_masses(source, volumes) * dt
+        source_integral += source_mass_rate * dt
         for weight, stage in zip((1 / 6, 1 / 6, 2 / 3), stage_fields):
-            decay_integral += weight * dt * _decay_rates(stage, field_specs, volumes)
-            cleanup_integral += weight * dt * cleanup_rate_s * _field_masses(stage, volumes)
-            outlet_integral += weight * dt * _outlet_rates(stage, mesh, velocity_z_m_s)
+            stage_masses = _field_masses(stage, volumes)
+            decay_integral += weight * dt * decay_vector * stage_masses
+            cleanup_integral += weight * dt * cleanup_rate_s * stage_masses
+            outlet_integral += weight * dt * _outlet_rates(stage, operator_geom.radial_shell_areas, velocity_z_m_s)
         limiter_integral += correction
         minimum_value = min(minimum_value, float(np.min(fields)))
         elapsed += dt
@@ -410,50 +454,80 @@ def _ssp_rk3_step(
     fields: np.ndarray,
     dt: float,
     mesh: RZStructuredMesh,
-    field_specs: Sequence[TransportFieldSpec],
+    operator_geom: _RZOperatorGeometry,
+    reaction_vector: np.ndarray,
     source: np.ndarray,
     *,
     velocity_z_m_s: float,
     diffusion_coefficient_m2_s: float,
-    cleanup_rate_s: float,
     positivity_floor: float,
 ) -> tuple[np.ndarray, tuple[np.ndarray, ...], np.ndarray]:
     u0 = fields
-    raw1 = u0 + dt * _rhs(u0, mesh, field_specs, source, velocity_z_m_s, diffusion_coefficient_m2_s, cleanup_rate_s)
+    raw1 = u0 + dt * _rhs(
+        u0,
+        mesh,
+        operator_geom,
+        reaction_vector,
+        source,
+        velocity_z_m_s,
+        diffusion_coefficient_m2_s,
+    )
     u1 = _enforce_floor(raw1, positivity_floor)
     raw2 = 0.75 * u0 + 0.25 * (
-        u1 + dt * _rhs(u1, mesh, field_specs, source, velocity_z_m_s, diffusion_coefficient_m2_s, cleanup_rate_s)
+        u1
+        + dt
+        * _rhs(
+            u1,
+            mesh,
+            operator_geom,
+            reaction_vector,
+            source,
+            velocity_z_m_s,
+            diffusion_coefficient_m2_s,
+        )
     )
     u2 = _enforce_floor(raw2, positivity_floor)
     raw3 = u0 / 3 + (2 / 3) * (
-        u2 + dt * _rhs(u2, mesh, field_specs, source, velocity_z_m_s, diffusion_coefficient_m2_s, cleanup_rate_s)
+        u2
+        + dt
+        * _rhs(
+            u2,
+            mesh,
+            operator_geom,
+            reaction_vector,
+            source,
+            velocity_z_m_s,
+            diffusion_coefficient_m2_s,
+        )
     )
     u3 = _enforce_floor(raw3, positivity_floor)
-    correction = _field_masses((u1 - raw1) / 6 + (2 / 3) * (u2 - raw2) + (u3 - raw3), mesh.cell_volumes_m3)
+    correction = _field_masses((u1 - raw1) / 6 + (2 / 3) * (u2 - raw2) + (u3 - raw3), operator_geom.volumes)
     return u3, (u0, u1, u2), correction
 
 
 def _rhs(
     fields: np.ndarray,
     mesh: RZStructuredMesh,
-    field_specs: Sequence[TransportFieldSpec],
+    operator_geom: _RZOperatorGeometry,
+    reaction_vector: np.ndarray,
     source: np.ndarray,
     velocity_z_m_s: float,
     diffusion_coefficient_m2_s: float,
-    cleanup_rate_s: float,
 ) -> np.ndarray:
-    rhs = np.array(source, dtype=float, copy=True)
-    for index, spec in enumerate(field_specs):
-        rhs[index] -= (max(spec.decay_constant_s, 0.0) + max(cleanup_rate_s, 0.0)) * fields[index]
+    rhs = source - reaction_vector[:, None, None] * fields
     if abs(velocity_z_m_s) > 0.0:
-        rhs -= _axial_upwind_divergence(fields, mesh, velocity_z_m_s)
+        rhs -= _axial_upwind_divergence(fields, mesh, operator_geom.axial_dz, velocity_z_m_s)
     if diffusion_coefficient_m2_s > 0.0:
-        rhs += diffusion_coefficient_m2_s * _axisymmetric_laplacian(fields, mesh)
+        rhs += _axisymmetric_laplacian(fields, operator_geom, diffusion_coefficient_m2_s)
     return rhs
 
 
-def _axial_upwind_divergence(fields: np.ndarray, mesh: RZStructuredMesh, velocity_z_m_s: float) -> np.ndarray:
-    dz = np.diff(mesh.axial_edges_m)
+def _axial_upwind_divergence(
+    fields: np.ndarray,
+    mesh: RZStructuredMesh,
+    dz: np.ndarray,
+    velocity_z_m_s: float,
+) -> np.ndarray:
     face_flux = np.zeros((fields.shape[0], mesh.axial_cells + 1, mesh.radial_cells), dtype=float)
     if velocity_z_m_s >= 0.0:
         face_flux[:, 1:-1, :] = velocity_z_m_s * fields[:, :-1, :]
@@ -464,29 +538,25 @@ def _axial_upwind_divergence(fields: np.ndarray, mesh: RZStructuredMesh, velocit
     return (face_flux[:, 1:, :] - face_flux[:, :-1, :]) / dz[None, :, None]
 
 
-def _axisymmetric_laplacian(fields: np.ndarray, mesh: RZStructuredMesh) -> np.ndarray:
-    volumes = mesh.cell_volumes_m3
-    radial_edges = mesh.radial_edges_m
-    axial_edges = mesh.axial_edges_m
-    dr = np.diff(radial_edges)
-    dz = np.diff(axial_edges)
+def _axisymmetric_laplacian(
+    fields: np.ndarray,
+    operator_geom: _RZOperatorGeometry,
+    diffusion_coefficient_m2_s: float = 1.0,
+) -> np.ndarray:
+    volumes = operator_geom.volumes
     lap = np.zeros_like(fields)
-
-    for radial_index in range(1, mesh.radial_cells):
-        r_face = radial_edges[radial_index]
-        left_dr = 0.5 * (dr[radial_index - 1] + dr[radial_index])
-        flux = (
-            2.0 * np.pi * r_face * dz[None, :] * (fields[:, :, radial_index] - fields[:, :, radial_index - 1]) / left_dr
+    if operator_geom.radial_face_conductance_per_diff.shape[1] > 0:
+        radial_flux = (diffusion_coefficient_m2_s * operator_geom.radial_face_conductance_per_diff)[None, :, :] * (
+            fields[:, :, 1:] - fields[:, :, :-1]
         )
-        lap[:, :, radial_index - 1] += flux / volumes[None, :, radial_index - 1]
-        lap[:, :, radial_index] -= flux / volumes[None, :, radial_index]
-
-    for axial_index in range(1, mesh.axial_cells):
-        z_dr = 0.5 * (dz[axial_index - 1] + dz[axial_index])
-        shell_area = np.pi * (radial_edges[1:] ** 2 - radial_edges[:-1] ** 2)
-        flux = shell_area[None, :] * (fields[:, axial_index, :] - fields[:, axial_index - 1, :]) / z_dr
-        lap[:, axial_index - 1, :] += flux / volumes[None, axial_index - 1, :]
-        lap[:, axial_index, :] -= flux / volumes[None, axial_index, :]
+        lap[:, :, :-1] += radial_flux / volumes[None, :, :-1]
+        lap[:, :, 1:] -= radial_flux / volumes[None, :, 1:]
+    if operator_geom.axial_face_conductance_per_diff.shape[0] > 0:
+        axial_flux = (diffusion_coefficient_m2_s * operator_geom.axial_face_conductance_per_diff)[None, :, :] * (
+            fields[:, 1:, :] - fields[:, :-1, :]
+        )
+        lap[:, :-1, :] += axial_flux / volumes[None, :-1, :]
+        lap[:, 1:, :] -= axial_flux / volumes[None, 1:, :]
     return lap
 
 
@@ -494,17 +564,9 @@ def _field_masses(fields: np.ndarray, volumes: np.ndarray) -> np.ndarray:
     return np.sum(fields * volumes[None, :, :], axis=(1, 2))
 
 
-def _decay_rates(fields: np.ndarray, field_specs: Sequence[TransportFieldSpec], volumes: np.ndarray) -> np.ndarray:
-    rates = np.zeros(len(field_specs), dtype=float)
-    for index, spec in enumerate(field_specs):
-        rates[index] = max(spec.decay_constant_s, 0.0) * float(np.sum(fields[index] * volumes))
-    return rates
-
-
-def _outlet_rates(fields: np.ndarray, mesh: RZStructuredMesh, velocity_z_m_s: float) -> np.ndarray:
+def _outlet_rates(fields: np.ndarray, radial_shell_areas: np.ndarray, velocity_z_m_s: float) -> np.ndarray:
     if velocity_z_m_s == 0.0:
         return np.zeros(fields.shape[0], dtype=float)
-    radial_shell_areas = np.pi * (mesh.radial_edges_m[1:] ** 2 - mesh.radial_edges_m[:-1] ** 2)
     if velocity_z_m_s > 0.0:
         outlet_values = fields[:, -1, :]
         return velocity_z_m_s * np.sum(outlet_values * radial_shell_areas[None, :], axis=1)
@@ -632,25 +694,28 @@ def _stable_time_step(
     velocity_z_m_s: float,
     diffusion_coefficient_m2_s: float,
     reaction_rate_s: float = 0.0,
+    operator_geom: _RZOperatorGeometry | None = None,
 ) -> float:
     if not math.isfinite(cfl) or not 0 < cfl <= 1:
         raise ValueError("CFL must be in (0, 1].")
     # Maximum outgoing rate of the actual FV operator, including cylindrical
     # areas, nonuniform cells, reactions, and all simultaneous losses.
-    volumes = mesh.cell_volumes_m3
-    dz, dr = np.diff(mesh.axial_edges_m), np.diff(mesh.radial_edges_m)
+    geom = operator_geom if operator_geom is not None else _build_operator_geometry(mesh)
+    volumes = geom.volumes
+    dz = geom.axial_dz
+    dr = geom.radial_dr
     if not np.all(np.isfinite(volumes)) or np.any(volumes <= 0) or np.any(dz <= 0) or np.any(dr <= 0):
         raise ValueError("Mesh cells must be finite and positive.")
     rates = np.full_like(volumes, reaction_rate_s) + abs(velocity_z_m_s) / dz[:, None]
-    for r in range(1, mesh.radial_cells):
-        conductance = diffusion_coefficient_m2_s * 2 * np.pi * mesh.radial_edges_m[r] * dz / (0.5 * (dr[r - 1] + dr[r]))
-        rates[:, r - 1] += conductance / volumes[:, r - 1]
-        rates[:, r] += conductance / volumes[:, r]
-    area = np.pi * np.diff(mesh.radial_edges_m**2)
-    for z in range(1, mesh.axial_cells):
-        conductance = diffusion_coefficient_m2_s * area / (0.5 * (dz[z - 1] + dz[z]))
-        rates[z - 1] += conductance / volumes[z - 1]
-        rates[z] += conductance / volumes[z]
+    if diffusion_coefficient_m2_s > 0.0:
+        if geom.radial_face_conductance_per_diff.shape[1] > 0:
+            r_cond = diffusion_coefficient_m2_s * geom.radial_face_conductance_per_diff
+            rates[:, :-1] += r_cond / volumes[:, :-1]
+            rates[:, 1:] += r_cond / volumes[:, 1:]
+        if geom.axial_face_conductance_per_diff.shape[0] > 0:
+            z_cond = diffusion_coefficient_m2_s * geom.axial_face_conductance_per_diff
+            rates[:-1, :] += z_cond / volumes[:-1, :]
+            rates[1:, :] += z_cond / volumes[1:, :]
     maximum = float(np.max(rates))
     return cfl / maximum if maximum > 0 else math.inf
 
@@ -708,11 +773,10 @@ def _write_solution_npz(path: Path, result: TransportResult) -> None:
         "axial_edges_m": result.mesh.axial_edges_m,
         "cell_volumes_m3": result.mesh.cell_volumes_m3,
     }
-    np.savez_compressed(path, **arrays)
-    schema = _transport_npz_schema(result, arrays)
-    _write_npz_sidecars(
+    write_npz_with_sidecars(
         path,
-        schema,
+        arrays,
+        _transport_npz_schema(result, arrays),
         title="Transport Solution NPZ",
         notes=[
             "Coordinates use axisymmetric R-Z ordering with field_values[field, axial_cell, radial_cell].",
@@ -752,21 +816,6 @@ def _transport_npz_schema(result: TransportResult, arrays: Mapping[str, np.ndarr
             for name, value in arrays.items()
         },
     }
-
-
-def _write_npz_sidecars(path: Path, schema: dict[str, Any], *, title: str, notes: Sequence[str]) -> None:
-    schema_path = path.with_suffix(".schema.json")
-    summary_path = path.with_suffix(".summary.md")
-    schema_path.write_text(json.dumps(schema, indent=2, sort_keys=True), encoding="utf-8")
-    lines = [f"# {title}", "", f"- Artifact: `{path.name}`", f"- Schema version: `{schema['schema_version']}`"]
-    lines.extend(f"- {note}" for note in notes)
-    lines.extend(["", "## Arrays", ""])
-    for name, spec in schema["arrays"].items():
-        lines.append(
-            f"- `{name}`: shape=`{spec['shape']}`, dtype=`{spec['dtype']}`, "
-            f"units=`{spec['units']}`, {spec['description']}"
-        )
-    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _transport_units(name: str) -> str:

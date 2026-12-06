@@ -549,9 +549,10 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return str(value)
+    return parsed if math.isfinite(parsed) else None
 
 
 def _coerce_float(value: Any) -> float | None:

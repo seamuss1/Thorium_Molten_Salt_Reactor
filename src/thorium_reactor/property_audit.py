@@ -18,7 +18,7 @@ def build_property_audit(config: Any) -> dict[str, Any]:
         properties_config = {}
     provider = str(properties_config.get("provider", "legacy_correlation"))
     reference_temperature_c = average_primary_temperature_c(config.reactor)
-    audit = {
+    audit: dict[str, Any] = {
         "provider": provider,
         "reference_temperature_c": round(float(reference_temperature_c), 6),
         "records": [],
@@ -88,7 +88,7 @@ def _describe_property_record(
     reference_temperature_c: float,
 ) -> dict[str, Any]:
     provider = str(spec.get("provider", "legacy_correlation"))
-    record = {
+    record: dict[str, Any] = {
         "path": path,
         "provider": provider,
         "units": spec.get("units"),
@@ -96,13 +96,14 @@ def _describe_property_record(
     }
     if provider in {"msd_tp", "msd_tp_redlich_kister"}:
         try:
-            record["source_evidence"] = describe_msd_tp_property(
+            evidence = describe_msd_tp_property(
                 spec,
                 temperature_c=reference_temperature_c,
                 expected_quantity="specific_heat" if quantity_name == "cp" else quantity_name,
             )
-            record["source_backing"] = record["source_evidence"].get("source_kind")
-            record["validity"] = record["source_evidence"].get("range_status")
+            record["source_evidence"] = evidence
+            record["source_backing"] = evidence.get("source_kind")
+            record["validity"] = evidence.get("range_status")
         except Exception as exc:
             record["source_backing"] = "invalid"
             record["error"] = str(exc)
