@@ -9,6 +9,7 @@ Errors always identify the artifact path and the offending field.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -176,6 +177,84 @@ def validate_transient_sweep(payload: Any, *, artifact: str = "transient_sweep.j
     return data
 
 
+def validate_transport_summary(payload: Any, *, artifact: str = "transport_summary.json") -> dict[str, Any]:
+    """Validate serialized R-Z finite-volume transport summary metadata and numerical acceptance."""
+    data = _require_mapping(payload, artifact, "<root>")
+    for field in ("model", "time_integration", "spatial_discretization"):
+        _require_str(data, artifact, field)
+    if data.get("status") != "completed":
+        raise SidecarValidationError(artifact, "status", f"is {data.get('status')!r}; expected 'completed'")
+    acceptance = _require_mapping(data.get("numerical_acceptance"), artifact, "numerical_acceptance")
+    if acceptance.get("status") != "accepted":
+        raise SidecarValidationError(
+            artifact,
+            "numerical_acceptance.status",
+            f"is {acceptance.get('status')!r}; a bundle must not publish unaccepted transport solutions",
+        )
+    tolerance = _require_finite_number(
+        acceptance.get("balance_tolerance"),
+        artifact,
+        "numerical_acceptance.balance_tolerance",
+        positive=True,
+    )
+    residual = _require_finite_number(
+        data.get("conservation_residual"),
+        artifact,
+        "conservation_residual",
+        non_negative=True,
+    )
+    if residual > tolerance:
+        raise SidecarValidationError(
+            artifact,
+            "conservation_residual",
+            f"{residual} exceeds balance_tolerance {tolerance}",
+        )
+    fields = data.get("fields")
+    if not isinstance(fields, list) or not fields:
+        raise SidecarValidationError(artifact, "fields", "must be a non-empty list")
+    return data
+
+
+def validate_depletion_summary(payload: Any, *, artifact: str = "depletion_summary.json") -> dict[str, Any]:
+    """Validate serialized Bateman depletion summary metadata and closed-chain conservation fields."""
+    data = _require_mapping(payload, artifact, "<root>")
+    for field in ("model", "backend", "chain_format", "chain_name", "atom_balance_status"):
+        _require_str(data, artifact, field)
+    if data.get("status") != "completed":
+        raise SidecarValidationError(artifact, "status", f"is {data.get('status')!r}; expected 'completed'")
+    for field in ("isotope_count", "zone_count", "steps"):
+        _require_positive_int(data, artifact, field)
+    if data.get("atom_balance_status") == "closed_chain":
+        _require_finite_number(
+            data.get("atom_balance_residual"),
+            artifact,
+            "atom_balance_residual",
+            non_negative=True,
+        )
+    return data
+
+
+def validate_npz_schema(payload: Any, *, artifact: str = "npz.schema.json") -> dict[str, Any]:
+    """Validate schema metadata accompanying compressed NPZ simulation archives."""
+    data = _require_mapping(payload, artifact, "<root>")
+    _require_positive_int(data, artifact, "schema_version")
+    for field in ("artifact", "model"):
+        _require_str(data, artifact, field)
+    arrays = _require_mapping(data.get("arrays"), artifact, "arrays")
+    if not arrays:
+        raise SidecarValidationError(artifact, "arrays", "must be a non-empty mapping")
+    for name, spec in arrays.items():
+        spec_map = _require_mapping(spec, artifact, f"arrays.{name}")
+        shape = spec_map.get("shape")
+        if not isinstance(shape, list) or not all(
+            isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0 for dim in shape
+        ):
+            raise SidecarValidationError(artifact, f"arrays.{name}.shape", "must be a list of non-negative integers")
+        for field in ("dtype", "units", "description"):
+            _require_str(spec_map, artifact, f"arrays.{name}.{field}", value=spec_map.get(field))
+    return data
+
+
 _SIDECAR_VALIDATORS = {
     "artifact_status.json": validate_artifact_status,
     "stage_manifest.json": validate_stage_manifest,
@@ -184,6 +263,10 @@ _SIDECAR_VALIDATORS = {
     "result_claims.json": validate_result_claims,
     "plots_manifest.json": validate_figure_catalog,
     "transient_sweep.json": validate_transient_sweep,
+    "transport_summary.json": validate_transport_summary,
+    "depletion_summary.json": validate_depletion_summary,
+    "transport_solution.schema.json": validate_npz_schema,
+    "depletion_matrix.schema.json": validate_npz_schema,
 }
 
 
@@ -229,3 +312,28 @@ def _require_version(data: dict[str, Any], artifact: str, supported: set[int]) -
     if version not in supported:
         raise SidecarValidationError(artifact, "schema_version", f"unsupported version {version!r}")
     return version
+
+
+def _require_positive_int(data: dict[str, Any], artifact: str, field: str) -> int:
+    value = data.get(field)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise SidecarValidationError(artifact, field, "must be a positive integer")
+    return value
+
+
+def _require_finite_number(
+    value: Any,
+    artifact: str,
+    field: str,
+    *,
+    non_negative: bool = False,
+    positive: bool = False,
+) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
+        raise SidecarValidationError(artifact, field, "must be a finite number")
+    number = float(value)
+    if positive and number <= 0.0:
+        raise SidecarValidationError(artifact, field, "must be positive")
+    if non_negative and number < 0.0:
+        raise SidecarValidationError(artifact, field, "must be non-negative")
+    return number

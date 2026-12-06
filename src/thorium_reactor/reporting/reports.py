@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from csv import DictWriter
@@ -11,8 +12,11 @@ from typing import Any
 
 from thorium_reactor.benchmarking import assess_benchmark_traceability
 from thorium_reactor.evidence import build_evidence_status
+from thorium_reactor.paths import atomic_write_text
 from thorium_reactor.reporting.plots import load_figure_catalog
 from thorium_reactor.sidecar_schemas import validate_bundle_sidecars
+
+LOGGER = logging.getLogger(__name__)
 
 
 def generate_report(
@@ -61,9 +65,9 @@ def generate_report(
     summary["design_readiness"] = design_readiness
     summary["result_claims"] = result_claims
     try:
-        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
-    except OSError:
-        pass
+        atomic_write_text(summary_path, json.dumps(summary, indent=2, sort_keys=True))
+    except OSError as exc:
+        LOGGER.warning("Could not write validation summary cache %s: %s", summary_path, exc)
 
     lines = [
         f"# {config['reactor']['name']}",
@@ -1099,8 +1103,8 @@ def _materialize_validation_summary_artifacts(
         details_csv = bundle_dir / "validation_details.csv"
         summary["details_json"] = details_json.name
         summary["details_csv"] = details_csv.name
-        details_json.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
-        details_csv.write_text(_validation_rows_csv(rows), encoding="utf-8")
+        atomic_write_text(details_json, json.dumps(summary, indent=2, sort_keys=True))
+        atomic_write_text(details_csv, _validation_rows_csv(rows))
     return summary
 
 
@@ -1464,13 +1468,9 @@ def _materialize_result_claims(
             }
         )
     path = bundle_dir / "result_claims.json"
-    path.write_text(json.dumps(claims, indent=2, sort_keys=True), encoding="utf-8")
-    (bundle_dir / "limitations_matrix.json").write_text(
-        json.dumps(limitations_matrix, indent=2, sort_keys=True), encoding="utf-8"
-    )
-    (bundle_dir / "design_readiness.json").write_text(
-        json.dumps(design_readiness, indent=2, sort_keys=True), encoding="utf-8"
-    )
+    atomic_write_text(path, json.dumps(claims, indent=2, sort_keys=True))
+    atomic_write_text(bundle_dir / "limitations_matrix.json", json.dumps(limitations_matrix, indent=2, sort_keys=True))
+    atomic_write_text(bundle_dir / "design_readiness.json", json.dumps(design_readiness, indent=2, sort_keys=True))
     return claims
 
 
@@ -1754,10 +1754,11 @@ def build_presentation_qa(bundle_dir: Path, report_text: str | None = None) -> d
 
 def _materialize_presentation_qa(bundle_dir: Path, report_text: str) -> None:
     qa = build_presentation_qa(bundle_dir, report_text=report_text)
+    qa_path = bundle_dir / "presentation_qa.json"
     try:
-        (bundle_dir / "presentation_qa.json").write_text(json.dumps(qa, indent=2, sort_keys=True), encoding="utf-8")
-    except OSError:
-        pass
+        atomic_write_text(qa_path, json.dumps(qa, indent=2, sort_keys=True))
+    except OSError as exc:
+        LOGGER.warning("Could not write presentation QA report %s: %s", qa_path, exc)
 
 
 def _qa_required_sections(checks: list[dict[str, Any]], report_text: str) -> None:

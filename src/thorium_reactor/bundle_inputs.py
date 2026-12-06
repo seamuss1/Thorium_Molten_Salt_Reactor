@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from thorium_reactor.config import CaseConfig, ConfigError, load_case_config, load_yaml, resolve_benchmark_path
-from thorium_reactor.paths import ResultBundle, case_config_path
+from thorium_reactor.paths import ResultBundle, atomic_write_text, case_config_path
 from thorium_reactor.runtime_context import build_runtime_context
 
 CASE_SNAPSHOT_NAME = "case_snapshot.yaml"
@@ -35,10 +35,10 @@ def ensure_bundle_inputs(repo_root: Path, bundle: ResultBundle, live_config: Cas
     benchmark_snapshot_path = bundle.root / BENCHMARK_SNAPSHOT_NAME
     provenance_path = bundle.root / PROVENANCE_NAME
     if not case_snapshot_path.exists():
-        case_snapshot_path.write_text(live_config.path.read_text(encoding="utf-8"), encoding="utf-8")
+        atomic_write_text(case_snapshot_path, live_config.path.read_text(encoding="utf-8"))
     live_benchmark_path = resolve_benchmark_path(repo_root, live_config.data)
     if live_benchmark_path and live_benchmark_path.exists() and not benchmark_snapshot_path.exists():
-        benchmark_snapshot_path.write_text(live_benchmark_path.read_text(encoding="utf-8"), encoding="utf-8")
+        atomic_write_text(benchmark_snapshot_path, live_benchmark_path.read_text(encoding="utf-8"))
     input_snapshots = _input_snapshot_records(repo_root, case_snapshot_path, benchmark_snapshot_path)
     runtime = build_runtime_context(command=["bundle-inputs", live_config.name, bundle.run_id], cwd=repo_root)
     if provenance_path.exists():

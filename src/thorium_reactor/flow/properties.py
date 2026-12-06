@@ -86,7 +86,7 @@ def evaluate_fluid_properties(
         else None
     )
 
-    properties = {
+    properties: dict[str, Any] = {
         "temperature_c": _round_float(temperature_c),
         "density_kg_m3": _round_float(density_kg_m3),
         "cp_j_kgk": _round_float(cp_j_kgk) if cp_j_kgk is not None else None,
@@ -386,6 +386,15 @@ def _source_backing_status(sources: dict[str, dict[str, Any]]) -> str:
     if "direct_record" in source_kinds or "redlich_kister_estimate" in source_kinds:
         return "partial"
     return "configured"
+
+
+def darcy_friction_factor(reynolds_number: float) -> float:
+    """Compute laminar Hagen-Poiseuille or turbulent Blasius Darcy friction factor."""
+    if reynolds_number <= 0.0:
+        return 0.0
+    if reynolds_number < 2300.0:
+        return 64.0 / reynolds_number
+    return 0.3164 / (reynolds_number**0.25)
 
 
 def _round_float(value: float) -> float:

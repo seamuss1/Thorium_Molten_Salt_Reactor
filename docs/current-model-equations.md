@@ -271,7 +271,18 @@ with:
 - `U_effective = configured U` when `steam_generator_overall_u_w_m2k > 0`
 - otherwise `U_effective = U_clean`
 
-The report surfaces both the configured and estimated clean `U`.
+The report surfaces both the configured and estimated clean `U`. In `physics_core`, the diagnostic heat-exchanger summary evaluates counterflow effectiveness-NTU using the effective overall heat-transfer coefficient $U_{\mathrm{effective}}$ and heat-capacity ratio $C_r = C_{\min} / C_{\max}$:
+
+$$
+\varepsilon =
+\begin{cases}
+1 - \exp(-\mathrm{NTU}), & C_r = 0 \\
+\frac{\mathrm{NTU}}{1 + \mathrm{NTU}}, & C_r = 1 \\
+\frac{1 - \exp\left[-\mathrm{NTU}(1 - C_r)\right]}{1 - C_r\exp\left[-\mathrm{NTU}(1 - C_r)\right]}, & 0 < C_r < 1
+\end{cases}
+$$
+
+with $Q_{\mathrm{est}} = C_{\min}\varepsilon(T_{\mathrm{hot,in}} - T_{\mathrm{secondary,in}})$.
 
 ## OpenMC Simulation Inputs
 
@@ -424,10 +435,7 @@ Segment residence fractions are normalized from the case `loop_segments` block,
 or inferred from primary-loop pipe geometry when available. The update is solved
 implicitly so severe flow-reduction scenarios remain numerically stable.
 
-The deterministic `physics_core` finite-volume precursor handoff uses the same
-idea, but now assigns its external-loop cells an absolute residence time from
-the run summary instead of a fixed nominal loop time. When primary-system
-inventory and flow are available, the loop residence estimate is:
+The deterministic `physics_core` finite-volume precursor handoff and the transient baseline both derive the external-loop residence time from the same inventory-excluding-core estimator instead of double-counting the active core volume. When primary-system inventory and flow are available, the loop residence estimate is:
 
 $$
 \tau_{\mathrm{loop,FV}}
@@ -548,10 +556,9 @@ $$
 
 where `A` contains decay, neutron transmutation, fission-yield production,
 online removal, and optional inter-zone transfer terms, while `b` contains
-feed/source terms. The default stepper uses SciPy
-`scipy.sparse.linalg.expm_multiply`; a dense NumPy fallback is available for
-small verification chains in runtimes that have not yet been bootstrapped with
-SciPy. The repo-local test chain lives at
+feed/source terms. The stepper uses SciPy
+`scipy.sparse.linalg.expm_multiply` on a prebuilt sparse CSR augmented
+operator. The repo-local test chain lives at
 `resources/depletion/tiny_thorium_chain.yaml`, and OpenMC-style XML chain
 imports are supported for realistic depletion-chain handoffs.
 

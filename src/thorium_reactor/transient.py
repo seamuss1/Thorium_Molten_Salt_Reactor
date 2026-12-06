@@ -12,6 +12,7 @@ from thorium_reactor.chemistry import (
 from thorium_reactor.config import validate_transient_scenario
 from thorium_reactor.precursors import (
     build_initial_precursor_state,
+    estimate_external_loop_residence_time,
     precursor_group_summary,
     precursor_loop_segment_summary,
     resolve_precursor_transport,
@@ -195,12 +196,14 @@ def _build_transient_baseline(config: Any, summary: dict[str, Any]) -> dict[str,
     delta_t_c = max(hot_leg_temp_c - cold_leg_temp_c, 1.0)
     core_residence_time_s = float(reduced_order.get("active_flow", {}).get("representative_residence_time_s", 1.0))
     total_fuel_volume_m3 = float(fuel_inventory.get("total_m3", 0.0))
-    total_volumetric_flow_m3_s = float(reduced_order.get("active_flow", {}).get("total_volumetric_flow_m3_s", 0.0))
-    loop_residence_time_s = (
-        total_fuel_volume_m3 / total_volumetric_flow_m3_s
-        if total_fuel_volume_m3 > 0.0 and total_volumetric_flow_m3_s > 0.0
-        else max(core_residence_time_s * 8.0, 5.0)
+    loop_residence = estimate_external_loop_residence_time(
+        summary,
+        core_residence_time_s=core_residence_time_s,
+        fallback_scale=8.0,
+        fallback_floor_s=5.0,
+        default_residence_s=5.0,
     )
+    loop_residence_time_s = float(loop_residence["residence_time_s"])
     cleanup_turnover_hours = float(
         fuel_cycle.get("cleanup_turnover_hours", 24.0 * float(config.reactor.get("cleanup_turnover_days", 14.0)))
     )
@@ -236,6 +239,7 @@ def _build_transient_baseline(config: Any, summary: dict[str, Any]) -> dict[str,
         "steady_state_delta_t_c": _round_float(delta_t_c),
         "core_residence_time_s": _round_float(max(core_residence_time_s, 0.05)),
         "loop_residence_time_s": _round_float(max(loop_residence_time_s, 0.5)),
+        "loop_residence_basis": str(loop_residence["basis"]),
         "cleanup_turnover_s": _round_float(cleanup_turnover_s),
         "cleanup_removal_efficiency": _round_float(cleanup_removal_efficiency),
         "initial_core_precursor_fraction": _round_float(initial_core_precursor_fraction),
@@ -286,7 +290,7 @@ def _integrate_transient(
     *,
     baseline: dict[str, Any],
     scenario: dict[str, Any],
-    model_parameters: dict[str, float],
+    model_parameters: dict[str, Any],
     depletion: dict[str, Any],
     chemistry: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -629,8 +633,16 @@ def _resolve_precursor_loop_segments(
         return [
             {
                 "id": str(segment.get("id") or segment.get("name") or f"loop_segment_{index + 1}"),
-                "residence_fraction": float(segment.get("residence_fraction", segment.get("volume_fraction", 0.0))),
-                "cleanup_weight": float(segment.get("cleanup_weight", segment.get("cleanup_fraction", 1.0))),
+                "residence_fraction": float(
+                    segment["residence_fraction"]
+                    if segment.get("residence_fraction") is not None
+                    else (segment["volume_fraction"] if segment.get("volume_fraction") is not None else 0.0)
+                ),
+                "cleanup_weight": float(
+                    segment["cleanup_weight"]
+                    if segment.get("cleanup_weight") is not None
+                    else (segment["cleanup_fraction"] if segment.get("cleanup_fraction") is not None else 1.0)
+                ),
             }
             for index, segment in enumerate(configured_segments)
             if isinstance(segment, dict)

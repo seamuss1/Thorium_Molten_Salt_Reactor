@@ -51,9 +51,9 @@ Figure sources:
 | Figure | Source bundle | Context |
 | --- | --- | --- |
 | TMSR-LF1 cutaway | `results/tmsr_lf1_core/full-suite-20260502-1916-r2/` | 250 MWth traceable surrogate core, 456 generated cells, 91 channels, 85 active-flow salt-bearing channels, `beta_eff = 0.000495`, traceability score 88.3, validation maturity score 68.9 |
-| Transient uncertainty envelope | `results/tmsr_lf1_core/full-suite-20260502-1916-r2/` | NumPy backend, 512 samples, p95 fuel-temperature peak 718.7 C for `mild_reactivity_insertion` |
+| Transient uncertainty envelope | `results/tmsr_lf1_core/full-suite-20261205-r1/` | NumPy backend, 512 samples, p95 fuel-temperature peak 718.7 C for `mild_reactivity_insertion` |
 | Flagship plant render | `results/flagship_grid_msr/flagship-plant-schematic/` | Full-plant 3D schematic for the 300 MWe flagship grid thorium MSR planning case |
-| Flagship finance waterfall | `results/flagship_grid_msr/full-suite-20260502-1916-r2/` | Commercial planning cost breakdown; planning-grade, not a vendor quote or investment estimate |
+| Flagship finance waterfall | `results/flagship_grid_msr/full-suite-20261205-r1/` | Commercial planning cost breakdown; planning-grade, not a vendor quote or investment estimate |
 
 ## Browser Lab
 

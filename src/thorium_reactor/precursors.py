@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from typing import Any
 
 TWO_REGION_PRECURSOR_TRANSPORT_MODEL = "two_region_six_group_advection_decay"
@@ -109,7 +111,7 @@ def build_initial_precursor_state(
         loop_inventories.append(loop_inventory)
         loop_segment_inventories.append(segment_inventory)
 
-    state = {
+    state: dict[str, Any] = {
         "core_inventories": core_inventories,
         "loop_inventories": loop_inventories,
         "loop_segment_inventories": loop_segment_inventories,
@@ -344,7 +346,7 @@ def normalize_loop_segments(loop_segments: Any | None) -> list[dict[str, float |
     for segment in raw_segments:
         residence_fraction = segment.get("residence_fraction", segment.get("volume_fraction", 0.0))
         try:
-            residence_values.append(max(float(residence_fraction), 0.0))
+            residence_values.append(max(float(residence_fraction if residence_fraction is not None else 0.0), 0.0))
         except (TypeError, ValueError):
             residence_values.append(0.0)
     residence_total = sum(residence_values)
@@ -356,7 +358,7 @@ def normalize_loop_segments(loop_segments: Any | None) -> list[dict[str, float |
     for index, segment in enumerate(raw_segments):
         cleanup_weight = segment.get("cleanup_weight", segment.get("cleanup_fraction", 1.0))
         try:
-            cleanup_weight_value = max(float(cleanup_weight), 0.0)
+            cleanup_weight_value = max(float(cleanup_weight if cleanup_weight is not None else 1.0), 0.0)
         except (TypeError, ValueError):
             cleanup_weight_value = 1.0
         segment_id = str(segment.get("id") or segment.get("name") or f"loop_segment_{index + 1}")
@@ -551,6 +553,82 @@ def _segment_inventories(state: dict[str, Any]) -> list[float]:
         for segment_index, inventory in enumerate(group_inventories[:segment_count]):
             totals[segment_index] += float(inventory)
     return totals
+
+
+def finite_float_or_default(value: Any, default: float) -> float:
+    """Parse a finite float from an arbitrary input or fall back to ``default``."""
+    if value is None or isinstance(value, bool):
+        return float(default)
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return result if math.isfinite(result) else float(default)
+
+
+def _pipe_loop_residence_time_s(raw_segments: Any) -> float:
+    if not isinstance(raw_segments, list):
+        return 0.0
+    residence_s = 0.0
+    for segment in raw_segments:
+        if not isinstance(segment, Mapping):
+            continue
+        flow_m3_s = finite_float_or_default(segment.get("volumetric_flow_m3_s"), 0.0)
+        length_m = finite_float_or_default(segment.get("length_m"), 0.0)
+        diameter_m = finite_float_or_default(segment.get("inner_diameter_m"), 0.0)
+        if flow_m3_s <= 0.0 or length_m <= 0.0 or diameter_m <= 0.0:
+            continue
+        volume_m3 = math.pi * (0.5 * diameter_m) ** 2 * length_m
+        residence_s += volume_m3 / flow_m3_s
+    return residence_s
+
+
+def estimate_external_loop_residence_time(
+    summary: Mapping[str, Any],
+    *,
+    core_residence_time_s: float = 0.0,
+    fallback_scale: float = 4.0,
+    fallback_floor_s: float = 0.2,
+    default_residence_s: float = 4.0,
+) -> dict[str, float | str]:
+    """Estimate external-loop fuel-salt residence time without double-counting the core."""
+    primary_system = summary.get("primary_system", {})
+    primary_system_map = primary_system if isinstance(primary_system, Mapping) else {}
+    flow_section = summary.get("flow", {})
+    reduced_order = flow_section.get("reduced_order", {}) if isinstance(flow_section, Mapping) else {}
+    active_flow = reduced_order.get("active_flow", {}) if isinstance(reduced_order, Mapping) else {}
+    primary_flow_m3_s = finite_float_or_default(primary_system_map.get("primary_volumetric_flow_m3_s"), 0.0)
+    active_flow_m3_s = finite_float_or_default(active_flow.get("total_volumetric_flow_m3_s"), 0.0)
+    flow_m3_s = primary_flow_m3_s if primary_flow_m3_s > 0.0 else active_flow_m3_s
+
+    inventory = primary_system_map.get("inventory", {})
+    fuel_salt = inventory.get("fuel_salt", {}) if isinstance(inventory, Mapping) else {}
+    total_fuel_salt_m3 = finite_float_or_default(fuel_salt.get("total_m3"), 0.0)
+    active_salt_m3 = finite_float_or_default(active_flow.get("total_salt_volume_cm3"), 0.0) * 1.0e-6
+    external_loop_m3 = max(total_fuel_salt_m3 - active_salt_m3, 0.0)
+    if external_loop_m3 > 0.0 and flow_m3_s > 0.0:
+        return {
+            "residence_time_s": external_loop_m3 / flow_m3_s,
+            "basis": "fuel_salt_inventory_minus_active_core_volume_over_primary_flow",
+        }
+
+    pipe_residence_s = _pipe_loop_residence_time_s(primary_system_map.get("loop_segments"))
+    if pipe_residence_s > 0.0:
+        return {
+            "residence_time_s": pipe_residence_s,
+            "basis": "primary_system_pipe_segment_volume_over_local_flow",
+        }
+
+    if core_residence_time_s > 0.0:
+        return {
+            "residence_time_s": max(core_residence_time_s * fallback_scale, fallback_floor_s),
+            "basis": "core_residence_time_scaled_fallback",
+        }
+
+    return {
+        "residence_time_s": float(default_residence_s),
+        "basis": "legacy_default_fallback",
+    }
 
 
 def _round_float(value: float) -> float:

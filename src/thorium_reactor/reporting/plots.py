@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from thorium_reactor.neutronics.openmc_compat import openmc
+from thorium_reactor.paths import atomic_write_text
 
 FIGURE_CATALOG_SCHEMA_VERSION = 2
 
@@ -183,6 +184,24 @@ _FIGURE_METADATA: dict[str, dict[str, Any]] = {
         "axes": {"x": "Validation status", "y": "Check count"},
         "units": {"y": "checks"},
         "conclusion": "Use to summarize readiness; failures, pending checks, and blocked checks require reviewer attention.",
+    },
+    "uncertainty_keff_interval": {
+        "title": "Uncertainty k-eff credible interval",
+        "caption": "2.5th, 50th, and 97.5th percentile k-eff distribution from the propagated parameter sweep.",
+        "quality_status": "publication_ready",
+        "report_section": "primary",
+        "axes": {"x": "k-eff", "y": "Uncertainty band"},
+        "units": {"x": "dimensionless"},
+        "conclusion": "Use to communicate propagated reactivity uncertainty bounds alongside Monte Carlo statistical noise.",
+    },
+    "uncertainty_tornado": {
+        "title": "Uncertainty sensitivity tornado",
+        "caption": "Top parameter contributors ranked by absolute reactivity sensitivity in pcm.",
+        "quality_status": "publication_ready",
+        "report_section": "primary",
+        "axes": {"x": "Ranking sensitivity (pcm)", "y": "Uncertain input parameter"},
+        "units": {"x": "pcm"},
+        "conclusion": "Use to prioritize nuclear-data, density, and engineering parameter refinements.",
     },
 }
 
@@ -521,8 +540,13 @@ def _update_plot_manifest(path: Path, assets: dict[str, str], *, remove: set[str
         "schema_version": FIGURE_CATALOG_SCHEMA_VERSION,
         "figures": {plot_id: catalog[plot_id] for plot_id in sorted(catalog)},
     }
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    atomic_write_text(path, json.dumps(manifest, indent=2, sort_keys=True))
     return load_plot_manifest(path)
+
+
+def register_plot_assets(manifest_path: Path, assets: dict[str, str]) -> dict[str, str]:
+    """Register or update plot assets in a schema v2 figure catalog manifest."""
+    return _update_plot_manifest(manifest_path, assets)
 
 
 def _read_plot_manifest_payload(path: Path) -> dict[str, Any]:
@@ -756,10 +780,11 @@ def _write_bar_chart_svg(
         bars.append(
             f'<text x="{center_x:.2f}" y="{value_label_y:.2f}" text-anchor="middle" font-size="12" fill="#334155">{escape(_format_value(value))}</text>'
         )
-        label_x = center_x - 6
-        label_y = height - bottom + 42
+        label_x = center_x + 4
+        label_y = height - bottom + 18
         bars.append(
-            f'<text x="{label_x:.2f}" y="{label_y:.2f}" transform="rotate(28 {label_x:.2f} {label_y:.2f})" '
+            f'<text x="{label_x:.2f}" y="{label_y:.2f}" text-anchor="end" '
+            f'transform="rotate(-28 {label_x:.2f} {label_y:.2f})" '
             f'font-size="12" fill="#334155">{escape(label)}</text>'
         )
 
@@ -772,7 +797,7 @@ def _write_bar_chart_svg(
   {"".join(bars)}
 </svg>
 """
-    output_path.write_text(svg, encoding="utf-8")
+    atomic_write_text(output_path, svg)
 
 
 def _write_line_chart_svg(values: list[float], output_path: Path, title: str) -> None:
@@ -868,7 +893,7 @@ def _write_xy_line_chart_svg(
   <text x="24" y="{height / 2:.2f}" text-anchor="middle" font-size="13" fill="#334155" transform="rotate(-90 24 {height / 2:.2f})">{escape(y_label)}</text>
 </svg>
 """
-    output_path.write_text(svg, encoding="utf-8")
+    atomic_write_text(output_path, svg)
 
 
 def _write_uncertainty_band_chart_svg(
@@ -972,7 +997,7 @@ def _write_uncertainty_band_chart_svg(
   <text x="24" y="{height / 2:.2f}" text-anchor="middle" font-size="13" fill="#334155" transform="rotate(-90 24 {height / 2:.2f})">{escape(y_label)}</text>
 </svg>
 """
-    output_path.write_text(svg, encoding="utf-8")
+    atomic_write_text(output_path, svg)
 
 
 def _write_schedule_gantt_svg(phases: list[dict[str, Any]], output_path: Path, *, title: str) -> None:
@@ -1038,7 +1063,7 @@ def _write_schedule_gantt_svg(phases: list[dict[str, Any]], output_path: Path, *
   {"".join(rows)}
 </svg>
 """
-    output_path.write_text(svg, encoding="utf-8")
+    atomic_write_text(output_path, svg)
 
 
 def _write_keff_history_svg(statepoint_path: Path, output_path: Path) -> bool:
@@ -1061,10 +1086,10 @@ def _write_keff_history_svg(statepoint_path: Path, output_path: Path) -> bool:
 def _format_value(value: float) -> str:
     magnitude = abs(value)
     if magnitude >= 100.0:
-        return f"{value:.1f}"
+        return _normalize_numeric_label(f"{value:.1f}")
     if magnitude >= 1.0:
-        return f"{value:.3f}"
-    return f"{value:.4f}"
+        return _normalize_numeric_label(f"{value:.3f}")
+    return _normalize_numeric_label(f"{value:.4f}")
 
 
 def _axis_tick_values(min_value: float, max_value: float, count: int) -> list[float]:

@@ -19,7 +19,8 @@ from scipy.stats import qmc
 
 from thorium_reactor.benchmarking import PCM_PER_DELTA_K, build_benchmark_residuals
 from thorium_reactor.config import CaseConfig, ConfigError, load_case_config, load_yaml
-from thorium_reactor.paths import ResultBundle, safe_path_segment
+from thorium_reactor.paths import ResultBundle, atomic_write_text, safe_path_segment
+from thorium_reactor.reporting.plots import register_plot_assets
 
 DEFAULT_UNCERTAINTY_SWEEP_MODEL = "solver_backed_geometry_material_uq_v1"
 DEFAULT_UNCERTAINTY_SWEEP_SAMPLES = 32
@@ -315,6 +316,7 @@ def build_uncertainty_budget(
         + input_sigma_pcm * input_sigma_pcm
     )
 
+    interval: dict[str, float | None]
     if len(keff_values):
         interval = {
             "p02_5": round(float(np.percentile(keff_values, 2.5)), 8),
@@ -536,7 +538,7 @@ def _execute_sample(
     # fails (or is interrupted), an old eigenvalue must not inherit new inputs.
     child_bundle.write_json("summary.json", {"case": config.name, "neutronics": {"status": "running"}, "metrics": {}})
     snapshot_path = child_bundle.root / "case_snapshot.yaml"
-    snapshot_path.write_text(yaml.safe_dump(perturbed_data, sort_keys=False), encoding="utf-8")
+    atomic_write_text(snapshot_path, yaml.safe_dump(perturbed_data, sort_keys=False))
     # Persist absence too: a rerun without benchmark inputs must not retain the
     # previous run's benchmark and fail the next resume fingerprint check.
     child_bundle.write_text("benchmark_snapshot.yaml", yaml.safe_dump(benchmark, sort_keys=False))
@@ -899,7 +901,7 @@ def _dominant_contributors(
             coefficients, *_ = np.linalg.lstsq(rows, centered_y, rcond=None)
             regression_scores = {parameter.id: float(coefficients[index]) for index, parameter in enumerate(parameters)}
 
-    contributors = []
+    contributors: list[dict[str, Any]] = []
     for parameter in parameters:
         minus = result_by_id.get(f"oat_{parameter.id}_minus", {})
         plus = result_by_id.get(f"oat_{parameter.id}_plus", {})
@@ -1148,23 +1150,16 @@ def _write_uncertainty_plots(bundle: ResultBundle, budget: dict[str, Any]) -> di
     interval = keff.get("input_interval", {})
     if isinstance(interval, dict) and interval.get("p02_5") is not None and interval.get("p97_5") is not None:
         path = bundle.plots_dir / "uncertainty_keff_interval.svg"
-        path.write_text(_interval_svg(keff), encoding="utf-8")
+        atomic_write_text(path, _interval_svg(keff))
         assets["uncertainty_keff_interval"] = str(path)
     contributors = budget.get("dominant_contributors", [])
     if contributors:
         path = bundle.plots_dir / "uncertainty_tornado.svg"
-        path.write_text(_tornado_svg(contributors[:8]), encoding="utf-8")
+        atomic_write_text(path, _tornado_svg(contributors[:8]))
         assets["uncertainty_tornado"] = str(path)
     if assets:
         manifest_path = bundle.root / PLOT_MANIFEST_NAME
-        manifest = {}
-        if manifest_path.exists():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                manifest = {}
-        manifest.update(assets)
-        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        return register_plot_assets(manifest_path, assets)
     return assets
 
 

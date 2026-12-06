@@ -15,6 +15,8 @@ from typing import Any
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
+from thorium_reactor.paths import atomic_write_text
+
 SVG_COLORS = {
     "uo2": "#c77d1c",
     "zirconium": "#7d8ea0",
@@ -239,12 +241,12 @@ def export_geometry(
     mp4_path = output_dir / f"{description['name']}.mp4"
     blender_script_path = output_dir / f"{description['name']}_blender_gpu.py"
 
-    svg_path.write_text(render_svg(description), encoding="utf-8")
-    obj_path.write_text(render_obj(description), encoding="utf-8")
-    stl_path.write_text(render_stl(description), encoding="utf-8")
-    mesh_validation_path.write_text(
+    atomic_write_text(svg_path, render_svg(description))
+    atomic_write_text(obj_path, render_obj(description))
+    atomic_write_text(stl_path, render_stl(description))
+    atomic_write_text(
+        mesh_validation_path,
         json.dumps(validate_watertight_meshes(description), indent=2, sort_keys=True),
-        encoding="utf-8",
     )
 
     assets = {
@@ -1569,7 +1571,7 @@ def render_gltf(description: dict[str, Any], output_path: Path) -> Path | None:
         "bufferViews": buffer_views,
         "accessors": accessors,
     }
-    output_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    atomic_write_text(output_path, json.dumps(payload, indent=2, sort_keys=True))
     return output_path
 
 
@@ -1735,7 +1737,7 @@ print(f"Rendering {{CASE_NAME}} with backend: {{backend}}")
 bpy.ops.render.render(write_still=True)
 print(f"Saved render to {{OUTPUT_PATH}}")
 '''
-    output_path.write_text(script, encoding="utf-8")
+    atomic_write_text(output_path, script)
     return output_path
 
 

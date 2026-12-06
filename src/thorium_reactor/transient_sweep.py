@@ -1378,9 +1378,9 @@ def _step_precursors_vectorized(
     for group_index, group in enumerate(groups):
         decay = max(float(group["decay_constant_s"]), 1.0e-12)
         source_rate = float(group["relative_yield_fraction"]) * backend.maximum(power_fraction, 0.0)
-        affine_constants = []
-        affine_slopes = []
-        segment_rates = []
+        affine_constants: list[Any] = []
+        affine_slopes: list[Any] = []
+        segment_rates: list[Any] = []
         prior_constant = backend.maximum(segment_inventory[:, group_index, 0], 0.0)
         prior_slope = dt * core_transport_rate_s
         for segment_index, residence_fraction in enumerate(residence):

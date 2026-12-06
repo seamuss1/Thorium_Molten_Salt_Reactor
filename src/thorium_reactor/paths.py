@@ -9,6 +9,7 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,21 +29,12 @@ def _default_file_mode() -> int:
     return 0o666 & ~umask
 
 
-def atomic_write_text(path: Path, contents: str) -> None:
-    """Write a bundle file so readers never observe a partial one.
-
-    The web process polls these files from another process while a CLI run is
-    writing them, so a plain write_text exposes a window where a reader sees a
-    truncated file. The web layer swallows the resulting JSONDecodeError and
-    renders the run as empty, which reads as data loss rather than a retry.
-
-    Writes to a temporary file in the same directory (so os.replace stays on
-    one filesystem and is atomic) and renames over the target.
-    """
+def atomic_write_bytes(path: Path, contents: bytes) -> None:
+    """Write binary contents via a sibling temp file, fsync, and atomic replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(contents)
             handle.flush()
             os.fsync(handle.fileno())
@@ -68,6 +60,46 @@ def atomic_write_text(path: Path, contents: str) -> None:
         # A successful replace already moved the file, so this is a no-op then
         # and a cleanup when anything above raised.
         Path(temp_name).unlink(missing_ok=True)
+
+
+def write_npz_with_sidecars(
+    path: Path,
+    arrays: Mapping[str, Any],
+    schema: Mapping[str, Any],
+    *,
+    title: str,
+    notes: Sequence[str],
+) -> None:
+    """Atomically write a compressed NPZ archive along with its schema and Markdown sidecars."""
+    import numpy as np
+
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **arrays)
+    atomic_write_bytes(path, buffer.getvalue())
+    atomic_write_text(path.with_suffix(".schema.json"), json.dumps(schema, indent=2, sort_keys=True))
+    lines = [f"# {title}", "", f"- Artifact: `{path.name}`", f"- Schema version: `{schema['schema_version']}`"]
+    lines.extend(f"- {note}" for note in notes)
+    lines.extend(["", "## Arrays", ""])
+    for name, spec in schema["arrays"].items():
+        lines.append(
+            f"- `{name}`: shape=`{spec['shape']}`, dtype=`{spec['dtype']}`, "
+            f"units=`{spec['units']}`, {spec['description']}"
+        )
+    atomic_write_text(path.with_suffix(".summary.md"), "\n".join(lines) + "\n")
+
+
+def atomic_write_text(path: Path, contents: str) -> None:
+    """Write a bundle file so readers never observe a partial one.
+
+    The web process polls these files from another process while a CLI run is
+    writing them, so a plain write_text exposes a window where a reader sees a
+    truncated file. The web layer swallows the resulting JSONDecodeError and
+    renders the run as empty, which reads as data loss rather than a retry.
+
+    Writes to a temporary file in the same directory (so os.replace stays on
+    one filesystem and is atomic) and renames over the target.
+    """
+    atomic_write_bytes(path, contents.encode("utf-8"))
 
 
 @dataclass(slots=True)
@@ -180,7 +212,7 @@ def append_stage_manifest(
 
 def refresh_bundle_artifact_statuses(bundle: ResultBundle, *, summary: dict[str, Any] | None = None) -> dict[str, Any]:
     summary = summary or {}
-    status = {
+    status: dict[str, Any] = {
         "schema_version": ARTIFACT_STATUS_SCHEMA_VERSION,
         "generator": "thorium_reactor.paths.refresh_bundle_artifact_statuses",
         "updated_utc": _utc_now(),
@@ -230,7 +262,7 @@ def create_result_bundle(repo_root: Path, case_name: str, run_id: str | None = N
             raise FileExistsError(f"Run '{resolved_run_id}' for case '{resolved_case_name}' already exists.")
         root.mkdir(parents=True, exist_ok=False)
     else:
-        root = None
+        allocated_root: Path | None = None
         resolved_run_id = ""
         for _ in range(8):
             resolved_run_id = default_run_id()
@@ -241,10 +273,11 @@ def create_result_bundle(repo_root: Path, case_name: str, run_id: str | None = N
                 candidate.mkdir(parents=True, exist_ok=False)
             except FileExistsError:
                 continue
-            root = candidate
+            allocated_root = candidate
             break
-        if root is None:
+        if allocated_root is None:
             raise FileExistsError(f"Could not allocate a unique run id for case '{resolved_case_name}'.")
+        root = allocated_root
 
     openmc_dir = root / "openmc"
     plots_dir = root / "plots"

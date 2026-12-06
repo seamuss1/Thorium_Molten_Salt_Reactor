@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -8,16 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import scipy.sparse as scipy_sparse
+from scipy.sparse.linalg import expm_multiply as scipy_expm_multiply
 
 from thorium_reactor.depletion.chain import DepletionChain, DepletionReaction, load_depletion_chain
-
-try:  # pragma: no cover - exercised when SciPy is installed in the runtime.
-    import scipy.sparse as scipy_sparse
-    from scipy.sparse.linalg import expm_multiply as scipy_expm_multiply
-except Exception:
-    scipy_sparse = None
-    scipy_expm_multiply = None
-
+from thorium_reactor.paths import write_npz_with_sidecars
 
 DEPLETION_MATRIX_MODEL = "native_sparse_bateman_depletion_matrix_v1"
 DEPLETION_NPZ_SCHEMA_VERSION = 1
@@ -32,6 +26,7 @@ class DepletionMatrixResult:
     feed_vector: np.ndarray
     removal_rates: np.ndarray
     shape: tuple[int, int]
+    augmented_matrix: Any = None
 
     @property
     def size(self) -> int:
@@ -54,20 +49,33 @@ def build_depletion_matrix(
     nuclide_index = {name: index for index, name in enumerate(nuclide_names)}
     zone_index = {name: index for index, name in enumerate(zones)}
     size = len(nuclide_names) * len(zones)
-    dense = np.zeros((size, size), dtype=float)
+    rows: list[int] = []
+    cols: list[int] = []
+    values: list[float] = []
     feed = np.zeros(size, dtype=float)
     removals = np.zeros(size, dtype=float)
     reaction_rates = reaction_rates_per_s or {}
 
     for zone in zones:
+        zone_idx = zone_index[zone]
         for parent in chain.nuclides:
-            parent_idx = _flat_index(zone_index[zone], nuclide_index[parent.name], len(nuclide_names))
+            parent_idx = _flat_index(zone_idx, nuclide_index[parent.name], len(nuclide_names))
             decay_constant = _decay_constant(parent.half_life_s)
             if decay_constant > 0.0:
-                dense[parent_idx, parent_idx] -= decay_constant
+                rows.append(parent_idx)
+                cols.append(parent_idx)
+                values.append(-decay_constant)
                 for mode in parent.decay_modes:
                     _add_product(
-                        dense, mode, decay_constant, parent_idx, zone_index[zone], nuclide_index, len(nuclide_names)
+                        rows,
+                        cols,
+                        values,
+                        mode,
+                        decay_constant,
+                        parent_idx,
+                        zone_idx,
+                        nuclide_index,
+                        len(nuclide_names),
                     )
             reaction_loss_rates: dict[str, float] = {}
             for reaction in parent.reactions:
@@ -82,23 +90,40 @@ def build_depletion_matrix(
                 else:
                     reaction_loss_rates[reaction.reaction_type] = rate
                     if rate > 0.0:
-                        dense[parent_idx, parent_idx] -= rate
+                        rows.append(parent_idx)
+                        cols.append(parent_idx)
+                        values.append(-rate)
                 if rate <= 0.0:
                     continue
                 if reaction.reaction_type.lower() == "fission":
                     for product, yield_fraction in reaction.fission_yields.items():
                         if product in nuclide_index:
-                            product_idx = _flat_index(zone_index[zone], nuclide_index[product], len(nuclide_names))
-                            dense[product_idx, parent_idx] += rate * float(yield_fraction)
+                            product_idx = _flat_index(zone_idx, nuclide_index[product], len(nuclide_names))
+                            rows.append(product_idx)
+                            cols.append(parent_idx)
+                            values.append(rate * float(yield_fraction))
                 else:
-                    _add_product(dense, reaction, rate, parent_idx, zone_index[zone], nuclide_index, len(nuclide_names))
+                    _add_product(
+                        rows,
+                        cols,
+                        values,
+                        reaction,
+                        rate,
+                        parent_idx,
+                        zone_idx,
+                        nuclide_index,
+                        len(nuclide_names),
+                    )
 
     for zone in zones:
+        zone_idx = zone_index[zone]
         for nuclide in nuclide_names:
-            idx = _flat_index(zone_index[zone], nuclide_index[nuclide], len(nuclide_names))
+            idx = _flat_index(zone_idx, nuclide_index[nuclide], len(nuclide_names))
             removal = _mapping_rate(removal_rates_per_s or {}, zone, nuclide)
             if removal > 0.0:
-                dense[idx, idx] -= removal
+                rows.append(idx)
+                cols.append(idx)
+                values.append(-removal)
                 removals[idx] = removal
             feed[idx] = _mapping_rate(feed_atoms_per_s or {}, zone, nuclide)
 
@@ -110,27 +135,39 @@ def build_depletion_matrix(
         rate = float(transfer.get("rate_per_s", 0.0) or 0.0)
         if rate <= 0.0 or source not in zone_index or target not in zone_index:
             continue
+        source_zone_idx = zone_index[source]
+        target_zone_idx = zone_index[target]
         for nuclide in nuclide_names:
-            source_idx = _flat_index(zone_index[source], nuclide_index[nuclide], len(nuclide_names))
-            target_idx = _flat_index(zone_index[target], nuclide_index[nuclide], len(nuclide_names))
-            dense[source_idx, source_idx] -= rate
-            dense[target_idx, source_idx] += rate
+            nuclide_idx = nuclide_index[nuclide]
+            source_idx = _flat_index(source_zone_idx, nuclide_idx, len(nuclide_names))
+            target_idx = _flat_index(target_zone_idx, nuclide_idx, len(nuclide_names))
+            rows.append(source_idx)
+            cols.append(source_idx)
+            values.append(-rate)
+            rows.append(target_idx)
+            cols.append(source_idx)
+            values.append(rate)
 
-    if scipy_sparse is not None:
-        matrix = scipy_sparse.csr_matrix(dense)
-        backend = "scipy_sparse_expm_multiply"
-    else:
-        matrix = dense
-        backend = "numpy_dense_expm_fallback"
+    matrix = scipy_sparse.csr_matrix((values, (rows, cols)), shape=(size, size), dtype=float)
+    matrix.sum_duplicates()
+    matrix.eliminate_zeros()
+    augmented = _build_augmented_matrix(matrix, feed)
     return DepletionMatrixResult(
         matrix=matrix,
-        backend=backend,
+        backend="scipy_sparse_expm_multiply",
         nuclide_names=nuclide_names,
         zone_names=zones,
         feed_vector=feed,
         removal_rates=removals,
         shape=(size, size),
+        augmented_matrix=augmented,
     )
+
+
+def _build_augmented_matrix(matrix: Any, feed_vector: np.ndarray) -> Any:
+    feed_column = scipy_sparse.csr_matrix(feed_vector[:, None], dtype=float)
+    zero = scipy_sparse.csr_matrix((1, 1), dtype=float)
+    return scipy_sparse.bmat([[matrix.tocsr(), feed_column], [None, zero]], format="csr")
 
 
 def step_depletion(matrix_result: DepletionMatrixResult, inventory: np.ndarray, dt_s: float) -> np.ndarray:
@@ -141,21 +178,13 @@ def step_depletion(matrix_result: DepletionMatrixResult, inventory: np.ndarray, 
         raise ValueError(f"Inventory vector must have shape {(matrix_result.size,)}.")
     if dt_s == 0.0:
         return start.copy()
-    feed = matrix_result.feed_vector
-    if scipy_sparse is not None and scipy_expm_multiply is not None and matrix_result.backend.startswith("scipy"):
-        feed_column = scipy_sparse.csr_matrix(feed[:, None])
-        zero = scipy_sparse.csr_matrix((1, 1))
-        augmented = scipy_sparse.bmat([[matrix_result.matrix, feed_column], [None, zero]], format="csr")
-        augmented_start = np.concatenate([start, [1.0]])
-        stepped = scipy_expm_multiply(augmented * float(dt_s), augmented_start)
-        return np.maximum(np.asarray(stepped[:-1], dtype=float), 0.0)
-
-    dense = _as_dense(matrix_result.matrix)
-    augmented = np.zeros((matrix_result.size + 1, matrix_result.size + 1), dtype=float)
-    augmented[:-1, :-1] = dense
-    augmented[:-1, -1] = feed
+    augmented = matrix_result.augmented_matrix
+    if augmented is None:
+        augmented = _build_augmented_matrix(matrix_result.matrix, matrix_result.feed_vector)
+        matrix_result.augmented_matrix = augmented
     augmented_start = np.concatenate([start, [1.0]])
-    return np.maximum(_dense_expm_action(augmented, augmented_start, float(dt_s))[:-1], 0.0)
+    stepped = scipy_expm_multiply(augmented * float(dt_s), augmented_start)
+    return np.maximum(np.asarray(stepped[:-1], dtype=float), 0.0)
 
 
 def run_depletion_case(config: Any, bundle: Any, summary: dict[str, Any]) -> dict[str, Any]:
@@ -243,7 +272,9 @@ def run_depletion_case(config: Any, bundle: Any, summary: dict[str, Any]) -> dic
 
 
 def _add_product(
-    dense: np.ndarray,
+    rows: list[int],
+    cols: list[int],
+    values: list[float],
     reaction: DepletionReaction,
     rate: float,
     parent_idx: int,
@@ -253,7 +284,9 @@ def _add_product(
 ) -> None:
     if reaction.target in nuclide_index:
         product_idx = _flat_index(zone_idx, nuclide_index[str(reaction.target)], nuclide_count)
-        dense[product_idx, parent_idx] += rate * float(reaction.branching_ratio)
+        rows.append(product_idx)
+        cols.append(parent_idx)
+        values.append(rate * float(reaction.branching_ratio))
 
 
 def _flat_index(zone_idx: int, nuclide_idx: int, nuclide_count: int) -> int:
@@ -300,74 +333,24 @@ def _mapping_rate(mapping: Mapping[str, Any], zone: str, nuclide: str) -> float:
     return 0.0
 
 
-def _dense_expm_action(matrix: np.ndarray, vector: np.ndarray, dt_s: float) -> np.ndarray:
-    scaled = matrix * dt_s
-    try:
-        values, vectors = np.linalg.eig(scaled)
-        inverse = np.linalg.inv(vectors)
-        result = vectors @ (np.exp(values) * (inverse @ vector))
-        result = np.real_if_close(result, tol=1000)
-        if np.iscomplexobj(result):
-            real_norm = float(np.linalg.norm(np.real(result), ord=np.inf))
-            imag_norm = float(np.linalg.norm(np.imag(result), ord=np.inf))
-            if imag_norm > max(1.0e-6, 1.0e-8 * max(real_norm, 1.0)):
-                return _rk4_action(matrix, vector, dt_s)
-            result = np.real(result)
-        return np.asarray(result, dtype=float)
-    except np.linalg.LinAlgError:
-        return _rk4_action(matrix, vector, dt_s)
-
-
-def _rk4_action(matrix: np.ndarray, vector: np.ndarray, dt_s: float) -> np.ndarray:
-    steps = max(int(math.ceil(dt_s / 60.0)), 1)
-    h = dt_s / steps
-    y = vector.astype(float, copy=True)
-    for _ in range(steps):
-        k1 = matrix @ y
-        k2 = matrix @ (y + 0.5 * h * k1)
-        k3 = matrix @ (y + 0.5 * h * k2)
-        k4 = matrix @ (y + h * k3)
-        y = y + h * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
-    return y
-
-
-def _as_dense(matrix: Any) -> np.ndarray:
-    if hasattr(matrix, "toarray"):
-        return np.asarray(matrix.toarray(), dtype=float)
-    return np.asarray(matrix, dtype=float)
-
-
 def _write_matrix_npz(path: Path, matrix_result: DepletionMatrixResult) -> None:
-    if scipy_sparse is not None and hasattr(matrix_result.matrix, "tocoo"):
-        matrix = matrix_result.matrix.tocsr()
-        arrays = {
-            "matrix_format": np.array(["csr"]),
-            "data": np.asarray(matrix.data, dtype=float),
-            "indices": np.asarray(matrix.indices, dtype=np.int64),
-            "indptr": np.asarray(matrix.indptr, dtype=np.int64),
-            "shape": np.asarray(matrix.shape, dtype=np.int64),
-            "backend": np.array([matrix_result.backend]),
-            "nuclide_names": np.array(matrix_result.nuclide_names),
-            "zone_names": np.array(matrix_result.zone_names),
-            "feed_vector": matrix_result.feed_vector,
-            "removal_rates": matrix_result.removal_rates,
-        }
-    else:
-        arrays = {
-            "matrix_format": np.array(["dense"]),
-            "dense_matrix": _as_dense(matrix_result.matrix),
-            "shape": np.asarray(matrix_result.shape, dtype=np.int64),
-            "backend": np.array([matrix_result.backend]),
-            "nuclide_names": np.array(matrix_result.nuclide_names),
-            "zone_names": np.array(matrix_result.zone_names),
-            "feed_vector": matrix_result.feed_vector,
-            "removal_rates": matrix_result.removal_rates,
-        }
-    np.savez_compressed(path, **arrays)
-    schema = _depletion_npz_schema(matrix_result, arrays)
-    _write_npz_sidecars(
+    matrix = matrix_result.matrix.tocsr()
+    arrays = {
+        "matrix_format": np.array(["csr"]),
+        "data": np.asarray(matrix.data, dtype=float),
+        "indices": np.asarray(matrix.indices, dtype=np.int64),
+        "indptr": np.asarray(matrix.indptr, dtype=np.int64),
+        "shape": np.asarray(matrix.shape, dtype=np.int64),
+        "backend": np.array([matrix_result.backend]),
+        "nuclide_names": np.array(matrix_result.nuclide_names),
+        "zone_names": np.array(matrix_result.zone_names),
+        "feed_vector": matrix_result.feed_vector,
+        "removal_rates": matrix_result.removal_rates,
+    }
+    write_npz_with_sidecars(
         path,
-        schema,
+        arrays,
+        _depletion_npz_schema(matrix_result, arrays),
         title="Depletion Matrix NPZ",
         notes=[
             "Matrix columns map parent nuclide-zone inventory to product nuclide-zone rates.",
@@ -407,19 +390,6 @@ def _depletion_npz_schema(matrix_result: DepletionMatrixResult, arrays: Mapping[
     }
 
 
-def _write_npz_sidecars(path: Path, schema: dict[str, Any], *, title: str, notes: Sequence[str]) -> None:
-    path.with_suffix(".schema.json").write_text(json.dumps(schema, indent=2, sort_keys=True), encoding="utf-8")
-    lines = [f"# {title}", "", f"- Artifact: `{path.name}`", f"- Schema version: `{schema['schema_version']}`"]
-    lines.extend(f"- {note}" for note in notes)
-    lines.extend(["", "## Arrays", ""])
-    for name, spec in schema["arrays"].items():
-        lines.append(
-            f"- `{name}`: shape=`{spec['shape']}`, dtype=`{spec['dtype']}`, "
-            f"units=`{spec['units']}`, {spec['description']}"
-        )
-    path.with_suffix(".summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
 def _depletion_units(name: str) -> str:
     return {
         "matrix_format": "label",
@@ -427,7 +397,6 @@ def _depletion_units(name: str) -> str:
         "indices": "index",
         "indptr": "index",
         "shape": "count",
-        "dense_matrix": "1/s",
         "backend": "label",
         "nuclide_names": "label",
         "zone_names": "label",
@@ -443,7 +412,6 @@ def _depletion_array_description(name: str) -> str:
         "indices": "CSR column indices for data",
         "indptr": "CSR row pointer offsets",
         "shape": "matrix shape",
-        "dense_matrix": "dense depletion matrix",
         "backend": "runtime backend used to assemble and step the matrix",
         "nuclide_names": "nuclide labels aligned with the flat inventory vector",
         "zone_names": "zone labels aligned with the flat inventory vector",
@@ -453,9 +421,7 @@ def _depletion_array_description(name: str) -> str:
 
 
 def _nonzero_count(matrix: Any) -> int:
-    if hasattr(matrix, "nnz"):
-        return int(matrix.nnz)
-    return int(np.count_nonzero(matrix))
+    return int(matrix.nnz)
 
 
 def _atom_balance_diagnostic(
@@ -463,11 +429,11 @@ def _atom_balance_diagnostic(
     initial: np.ndarray,
     final: np.ndarray,
 ) -> dict[str, float | str | None]:
-    dense = _as_dense(matrix_result.matrix)
-    column_sums = np.sum(dense, axis=0)
-    closed_matrix = np.allclose(column_sums, 0.0, atol=1.0e-14) and np.allclose(matrix_result.feed_vector, 0.0)
+    matrix = matrix_result.matrix
+    column_sums = np.asarray(matrix.sum(axis=0), dtype=float).ravel()
+    closed_matrix = bool(np.allclose(column_sums, 0.0, atol=1.0e-14) and np.allclose(matrix_result.feed_vector, 0.0))
     scale = max(float(np.sum(np.abs(initial))), float(np.sum(np.abs(final))), 1.0)
-    net_source_sink_rate = float(np.sum(dense @ initial) + np.sum(matrix_result.feed_vector))
+    net_source_sink_rate = float(np.sum(matrix @ initial) + np.sum(matrix_result.feed_vector))
     if closed_matrix:
         return {
             "residual": abs(float(np.sum(final) - np.sum(initial))) / scale,
