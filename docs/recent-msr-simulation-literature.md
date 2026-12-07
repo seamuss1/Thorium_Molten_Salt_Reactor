@@ -11,6 +11,28 @@ transport explicit in reports and metrics with core and external-loop segment
 source fractions. These implemented equations are documented in
 `docs/current-model-equations.md`.
 
+## December 7, 2026 Update
+
+This targeted screen reviewed recent primary literature and official technical
+records available through December 7, 2026. It found no defensible, narrow
+parameter or model-closure change for the current reduced-order architecture.
+The result is deliberately a no-code-change decision: importing coefficients
+from a different salt, geometry, flow regime, or solver validation case would
+make the canonical cases look more realistic without actually improving their
+traceability.
+
+| Source and evidence accessed | Finding relevant to this repository | Action |
+| --- | --- | --- |
+| Abuqudaira, Tsvetkov, and Sabharwall, [reduced and expanded DNP representations](https://doi.org/10.1016/j.anucene.2025.111461), *Annals of Nuclear Energy* 219 (2025) 111461 | Reduced DNP representations can distort liquid-fuel transient response; group data and circulating-fuel treatment remain consequential. | No change: the repository already exposes configurable multi-group core/external-loop DNP inventories, flow-scaled residence, and source fractions. The paper does not supply an applicable calibration coefficient for these cases. |
+| Deng et al., [RKDG delayed-neutron and decay-heat precursor transport](https://doi.org/10.1016/j.applthermaleng.2026.129983), *Applied Thermal Engineering* (2026) 129983 | A higher-order one-dimensional transport discretization reduces numerical diffusion in convection-dominated precursor fields. | Keep the existing implicit finite-volume screen. Replacing it with RKDG would be a solver-architecture project requiring convergence studies and validation cases, not a safe incremental realism change. |
+| [Development of integrated system-level analysis capabilities in SAM](https://doi.org/10.1016/j.nucengdes.2026.115082), *Nuclear Engineering and Design* (2026) 115082 | Current system tools integrate precursor drift, species transport, chemistry, corrosion, decay heat, and thermal hydraulics rather than treating them as independent coefficient corrections. | Retain explicit screening labels for the repository's chemistry, tritium, and cleanup proxies. A coupled species inventory is the next material capability, but is out of scope for a narrow update. |
+| [Coupled point-reactor and multi-channel DNP transport](https://www.sciencedirect.com/science/article/pii/S1738573326002354), *Nuclear Engineering and Technology* (2026) | Multi-channel/adjoint treatment improves flowing-fuel reactivity predictions, with the reported MSRE comparison dependent on the model's channel and importance data. | No change: static importance weighting is already reported. Do not fabricate multi-channel coefficients without geometry-resolved flow paths and an adjoint solution for each repository case. |
+
+The review therefore preserves the architecture and its stated limitations. The
+highest-value future change remains a validated, finite-volume species/
+inventory transport model coupled to cleanup and reactivity feedback; it should
+be introduced only with case-matched data and a dedicated verification plan.
+
 ## October 28, 2026 Update
 
 This targeted refresh checks primary publisher and laboratory records available
