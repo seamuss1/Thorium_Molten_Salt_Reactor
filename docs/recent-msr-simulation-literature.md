@@ -11,6 +11,33 @@ transport explicit in reports and metrics with core and external-loop segment
 source fractions. These implemented equations are documented in
 `docs/current-model-equations.md`.
 
+## December 14, 2026 Update
+
+This focused screen covers primary literature published or accepted since the
+previous December review. It confirms that the repository's explicit
+multi-group precursor and decay-heat transport screens are the appropriate
+reduced-order boundary, but does not support a new numerical closure.
+
+| Source and evidence accessed | Finding relevant to this repository | Action |
+| --- | --- | --- |
+| Lee and Paek, [on-line DNP-drift reactivity observer](https://doi.org/10.1016/j.net.2026.104741), accepted September 2026, publisher pre-proof | During varying-power transients, a static flowing-fuel `beta_eff` conflates ordinary precursor lag with the flow-induced drift channel. The paper's shadow observer uses one differential equation per group and is verified against closed-form references, not MSRE measurements. | Retain the current static, post-processed `beta_eff` and explicitly do not present it as a time-domain drift-reactivity observer. Adding that observer would require an independently verified transient reactivity accounting contract. |
+| Li et al., [MSRE loop decay-heat distribution](https://doi.org/10.1016/j.pnucene.2025.106060), *Progress in Nuclear Energy* 191 (2026) 106060 | The coupled flow-transfer-burnup calculation attributes about 40% of equilibrium decay heat to 1 s--1 min nuclides, reports salt-phase decay heat redistribution with flow, and finds that long-lived insoluble nuclides can accumulate on high-surface-area components. Its reported wall, gas, and salt allocations depend on nuclide transport, deposition, and mass-transfer inputs. | Keep the three-group salt-phase decay-heat source partition as a screening result only. Do not infer wall/off-gas heat fractions or add a deposition multiplier without a species inventory, deposition, and geometry model. |
+| Deng et al., [RKDG DNP and decay-heat transport](https://doi.org/10.1016/j.applthermaleng.2026.129983), *Applied Thermal Engineering* 289 (2026) 129983 | A higher-order one-dimensional transport treatment reduces numerical diffusion and was checked against MSRE startup, coastdown, and reactivity-insertion data. Its result supports spatially resolved transport, but it is a RELAP5-class solver extension rather than a coefficient source. | No implementation: replacing the repository's implicit finite-volume screen with RKDG would require discretization convergence studies and case-level validation, not a narrow patch. |
+
+The 2025 MSRE pump-transient benchmark remains the most directly reusable
+validation context for the present model: it reports 1D-versus-experiment
+reactivity error and identifies bypass flow and radial DNP distribution as
+early-transient limitations. The source does not make its full transient input
+series a drop-in canonical case for this repository. Its published MSRE salt
+property uncertainty table is likewise case-specific and is not transplanted
+into the TMSR or generic-case defaults.
+
+Source: Elhareef et al., [MSRE pump-transient benchmark](https://doi.org/10.1080/00295639.2025.2475650), *Nuclear Science and Engineering* (2025).
+
+Result: no code, configuration, or test change is warranted in this run. The
+current documentation continues to distinguish reduced-order transport and
+screening from coupled depletion, deposition, and transient-reactivity models.
+
 ## October 28, 2026 Update
 
 This targeted refresh checks primary publisher and laboratory records available
