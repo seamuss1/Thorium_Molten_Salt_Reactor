@@ -315,3 +315,7 @@ It is still not a spatial neutron kinetics solve, a Mole/Griffin coupling, a
 RELAP5-class system model, or a finite-volume species-transport solver. The next
 scientifically natural step is to calibrate these screens against open
 cross-code outputs and, where data are available, measured operating histories.
+
+## Literature review: 2026-12-21
+
+Mao et al., *Energies* 19 (2026), 13, https://doi.org/10.3390/en19010013, benchmark a Modelica/TRANSFORM MSRE primary-loop model against historical pump and natural-circulation data. They report that core axial nodalization affects delayed-neutron precursor loss estimates. This is a reminder that this repository's lumped core and segmented external loop cannot establish spatial convergence or replace benchmarked system calculations. The paper does not supply a transferable correction for this model; no physics or default coefficient change is justified without a case-matched benchmark and uncertainty assessment.
