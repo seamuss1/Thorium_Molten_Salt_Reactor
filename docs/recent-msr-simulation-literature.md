@@ -11,6 +11,31 @@ transport explicit in reports and metrics with core and external-loop segment
 source fractions. These implemented equations are documented in
 `docs/current-model-equations.md`.
 
+## December 28, 2026 Review
+
+This targeted review considered recent primary papers against the current
+reduced-order model; it is not a systematic review. No code change is justified
+by these sources alone.
+
+- [Zhu et al. (2026), energy deposition in a liquid-fuel thorium MSR](https://doi.org/10.3390/jne7030055),
+  used Monte Carlo transport for a particular 150 MW reactor and found distinct,
+  spatially non-proportional heat deposition in salt, graphite, and alloy.
+  Its fuel salt was static, so delayed-precursor advection was excluded. The
+  case-specific tallies are not transferable coefficients for this repository's
+  cases. The present reduced-order thermal results cannot establish local
+  graphite or structural hot spots; a future material-resolved heat-source
+  model needs case-specific transport data and an energy-conserving coupling.
+- [Residence time distribution of delayed neutron precursors in molten salt
+  reactor shell-tube heat exchangers](https://doi.org/10.1016/j.net.2026.104696),
+  published online in 2026 (assigned to a 2027 issue), reports a 3D numerical
+  MSRE heat-exchanger study with nonuniform flow and precursor residence times.
+  The existing serial loop cells represent a simplified distribution, not that
+  geometry's resolved flow or parallel paths. The paper does not establish a
+  case-matched closure for the repository's loops; do not substitute its reported
+  fractions as general parameters. A future change would require accessible
+  reference data, a defined residence-time distribution and independent
+  validation, including decay and normalization conventions.
+
 ## October 28, 2026 Update
 
 This targeted refresh checks primary publisher and laboratory records available
