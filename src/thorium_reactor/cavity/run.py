@@ -307,6 +307,11 @@ def frame(reactor: CavityReactor) -> dict[str, np.ndarray]:
     }
 
 
+def _integral(values: np.ndarray, times: np.ndarray) -> float:
+    """By the trapezoidal rule. ``np.trapezoid`` only exists from NumPy 2.0 on."""
+    return float(np.sum((values[1:] + values[:-1]) * np.diff(times)) / 2.0)
+
+
 def closure(history: CavityHistory, problem: CavityProblem) -> float:
     """Heat produced less heat removed less heat stored over the events, relative to heat produced.
 
@@ -315,8 +320,8 @@ def closure(history: CavityHistory, problem: CavityProblem) -> float:
     """
     times = history.column("time_s")
     volume = problem.box.cells * problem.box.volume
-    produced = float(np.trapezoid(history.column("heat_to_salt_w"), times))
-    removed = float(np.trapezoid(history.column("heat_removed_w"), times))
+    produced = _integral(history.column("heat_to_salt_w"), times)
+    removed = _integral(history.column("heat_removed_w"), times)
     warmth = history.column("mean_temperature_k")
     stored = (warmth[-1] - warmth[0]) * problem.salt.heat_capacity * volume
     return float((produced - removed - stored) / produced)

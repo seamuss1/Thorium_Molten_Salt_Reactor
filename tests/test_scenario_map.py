@@ -353,13 +353,13 @@ def test_summary_finds_the_worst_point_of_each_tail() -> None:
 
 
 def test_a_limit_counts_the_points_on_its_adverse_side() -> None:
-    """A low delayed neutron source is the adverse one, so the points that stay below the limit count."""
+    """A low delayed neutron source is the adverse one, so the points that do not exceed the limit count."""
     name = "minimum_core_delayed_neutron_source_fraction"
     middle = _map("flow_fraction=0.3,0.6,1.0")["outcomes"][name]["quantiles"]["p50"][1]
     payload = _map("flow_fraction=0.3,0.6,1.0", limits={name: middle})
     outcome = scenario_map_summary(payload, history_path="")["outcomes"][name]
     below = 1.0 - np.array(payload["outcomes"][name]["probability_above_limit"])
-    assert outcome["adverse_side"] == "below"
+    assert outcome["adverse_side"] == "at_or_below"
     assert outcome["highest_probability_beyond_limit"] == pytest.approx(below.max())
     assert outcome["points_beyond_limit_5_percent"] == np.count_nonzero(below > 0.05) > 0
     assert below[0] > below[2]

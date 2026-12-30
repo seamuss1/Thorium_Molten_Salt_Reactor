@@ -477,6 +477,21 @@ def test_events_move_the_controls():
     )
 
 
+def test_an_event_starts_from_where_the_one_before_had_come():
+    """A second event during a decay takes over from the value reached, which then stays fixed."""
+    case = dataclasses.replace(
+        load_cavity_case(SCENARIO),
+        events=(
+            Event(0.0, "cooling_fraction", 0.0, time_constant_s=10.0),
+            Event(10.0, "cooling_fraction", 1.0, ramp_s=10.0),
+        ),
+    )
+    reached = np.exp(-1.0)
+    assert case.control("cooling_fraction", 10.0) == pytest.approx(reached)
+    assert case.control("cooling_fraction", 15.0) == pytest.approx((reached + 1.0) / 2.0)
+    assert case.control("cooling_fraction", 25.0) == 1.0
+
+
 def test_events_count_by_their_time_and_not_by_their_place(tmp_path):
     text = SCENARIO.read_text(encoding="utf-8")
     head, events = text.split("events:\n")

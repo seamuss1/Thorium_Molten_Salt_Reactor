@@ -63,11 +63,15 @@ class CavityCase:
     courant: float
 
     def control(self, name: str, time_s: float) -> float:
-        """The value of a control at ``time_s`` after the power was let go."""
+        """The value of a control at ``time_s`` after the power was let go.
+
+        An event starts from where the one before it had brought the control by then, and
+        ends that one: an unfinished ramp or decay does not go on underneath.
+        """
         value = self.problem.lid_speed if name == "lid_speed_m_s" else 1.0
-        for event in self.events:
-            if event.control == name:
-                value = event.moved(value, time_s)
+        events = [event for event in self.events if event.control == name and event.time_s < time_s]
+        for event, end in zip(events, [later.time_s for later in events[1:]] + [time_s]):
+            value = event.moved(value, end)
         return value
 
     def on_mesh(self, cells: int) -> CavityCase:

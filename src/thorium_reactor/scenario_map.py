@@ -464,7 +464,8 @@ def scenario_map_summary(payload: Mapping[str, Any], *, history_path: str) -> di
             chances = 1.0 - above if low else above
             outcomes[outcome.name] |= {
                 "limit": entry["limit"],
-                "adverse_side": "below" if low else "above",
+                # The count is of values strictly above, so the other side includes the limit itself.
+                "adverse_side": "at_or_below" if low else "above",
                 "points_beyond_limit_5_percent": int(np.count_nonzero(chances > 0.05)),
                 "highest_probability_beyond_limit": _significant(float(chances.max()), 8),
             }
