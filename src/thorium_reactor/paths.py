@@ -168,7 +168,11 @@ def append_stage_manifest(
     runtime_context: dict[str, Any] | None = None,
     repo_root: Path | None = None,
     message: str | None = None,
+    device: str | None = None,
 ) -> dict[str, Any]:
+    """Append one stage record. ``device`` names what the stage computed on;
+    without it the record falls back to the device configured for the process.
+    """
     manifest_path = bundle.root / "stage_manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -192,9 +196,12 @@ def append_stage_manifest(
         "status": status,
         "runtime_context": context,
         "backend": context.get("backend", {"service": context.get("service", "host")}),
-        "device": context.get("backend", {}).get("device", "host-cpu")
-        if isinstance(context.get("backend"), dict)
-        else "host-cpu",
+        "device": device
+        or (
+            context.get("backend", {}).get("device", "host-cpu")
+            if isinstance(context.get("backend"), dict)
+            else "host-cpu"
+        ),
         "input_snapshot": (inputs or {}).get("input_snapshots")
         or {
             "case": (inputs or {}).get("case", {}),

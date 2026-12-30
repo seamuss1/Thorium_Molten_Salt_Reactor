@@ -14,8 +14,6 @@ from typing import Any
 
 import numpy as np
 import yaml
-from scipy import stats
-from scipy.stats import qmc
 
 from thorium_reactor.benchmarking import PCM_PER_DELTA_K, build_benchmark_residuals
 from thorium_reactor.config import CaseConfig, ConfigError, load_case_config, load_yaml
@@ -220,6 +218,9 @@ def build_uncertainty_samples(
     seed: int,
     sampler: str = "sobol",
 ) -> list[dict[str, Any]]:
+    from scipy import stats
+    from scipy.stats import qmc
+
     parameter_list = list(parameters)
     if sampler != "sobol":
         raise ValueError(f"Unsupported uncertainty sampler: {sampler}.")

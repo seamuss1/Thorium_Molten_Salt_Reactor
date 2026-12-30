@@ -9,7 +9,9 @@ These checks verify numerical behavior of screening models, not reactor validati
 Scalar, Python-ensemble, NumPy, and Torch integrations use the same time grid.
 The first observation is the initialized state at zero. Intervals end at the next
 nominal output time, event time, or requested end time. Each state update uses the
-actual interval length, including a final partial step. A requested step longer
+actual interval length, including a final partial step. The array backends take
+an interval within $10^{-9}$ relative of the nominal step as the nominal step, so
+that rounding in the time grid does not count as a new step size. A requested step longer
 than the duration produces one shortened step. Events are right-continuous:
 controls at a boundary apply to the following interval; an end-time event changes
 reported controls/reactivity without advancing state. Histories include event
@@ -105,6 +107,18 @@ explicit void cell, including small gaps in the supplied core configurations.
 Detailed-core void cells share the material cells' axial bounds. Build manifests
 separate declared layer counts from OpenMC void-gap and total cell counts.
 
+## Recorded steps of long transients
+
+A run of more than 3,601 steps records a selection of them: evenly spaced ones, and
+in addition steps at distances of 1, 2, 4, 8, ... after the start of the run, after
+the beginning and end of every ramp, and after every event that moves a control by
+more than 5% of its range in the scenario. Integration, the maxima over all samples
+(`peak_*_max`) and the health checks cover every step. The extremes of a percentile
+over time (`peak_*_p95`, `minimum_*_p05`) are taken over the recorded steps, so a
+short peak between two of them is understated; `report.md` says so where it applies.
+Among the shipped scenarios the largest difference found is 0.6 C.
+`metrics.step_count` and `metrics.history_points` give both counts.
+
 ## R-Z finite-volume transport
 
 The current model is `native_rz_finite_volume_ssprk3_v2`: one cell-average scalar
@@ -138,7 +152,8 @@ target-only and geometry perturbations, a manufactured diffusion eigenproblem,
 the unequal two-cell ring, source/removal balances, dimensional scaling,
 manufactured diffusion mesh refinement, RK-stage balances for small inventories,
 stiff reactions, outflow in both directions, and deliberately failed solves.
-XPU checks are opt-in with `RUN_XPU_NUMERICAL_TESTS=1` on supported hardware.
+GPU checks carry the `hardware` marker and skip without a GPU that has float64; run
+them with `python -m pytest -m hardware`.
 
 `tests/test_audit_numerical_fixes.py` adds branched-reaction analytic solutions,
 stock active-core geometry, precursor cleanup/source balances and beta response,

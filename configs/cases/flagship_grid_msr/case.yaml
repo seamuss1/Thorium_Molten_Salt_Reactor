@@ -546,6 +546,77 @@ transient:
         - time_s: 160.0
           reactivity_step_pcm: -15.0
           flow_fraction: 1.0
+    # The library below is described, with its sources, in docs/transient-scenarios.md.
+    - name: unprotected_loss_of_flow
+      basis: >-
+        Source: exponential coastdown with a 20 s constant (750 MWt MSDR, ORNL/TM-2018/876) to 10% flow, an arbitrary
+        minimum of ORNL-TM-2927 that supposes a pony motor.
+      duration_s: 1800.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, exponential_time_constant_s: 20.0, flow_fraction: 0.1 }
+    - name: unprotected_loss_of_heat_sink
+      basis: >-
+        Source: secondary flow to 10% in 10 s, a 2250 MWt MSBR case (Energies 18, 670). Assumption: linear, and heat
+        removal follows that flow.
+      duration_s: 1800.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, ramp_s: 10.0, heat_sink_fraction: 0.1 }
+    - name: reactivity_ramp
+      basis: >-
+        Source: +0.05% dk/k at 0.1% per minute, controller disconnected, 1000 MWe MSBR (ORNL-TM-2489).
+      duration_s: 900.0
+      time_step_s: 0.1
+      events:
+        - { time_s: 10.0, ramp_s: 30.0, reactivity_step_pcm: 50.0 }
+    - name: overcooling
+      basis: >-
+        Source: secondary side 100 K colder, exponential with a 1 s constant, an MSFR assumption of Fiorina et al.
+      duration_s: 1000.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, exponential_time_constant_s: 1.0, sink_temp_offset_c: -100.0 }
+    - name: station_blackout
+      basis: >-
+        Source: both salt pumps and the radiator fan trip at once in an MSRE study (Energies 18, 2179). Assumption: the
+        heat sink goes with them, in the shapes of the two loss scenarios above.
+      duration_s: 3600.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, exponential_time_constant_s: 20.0, flow_fraction: 0.1 }
+        - { time_s: 10.0, ramp_s: 10.0, heat_sink_fraction: 0.1 }
+    - name: loss_of_xenon_removal
+      basis: >-
+        Assumption: imposed reactivity, because the xenon state of this model cannot show a loss of removal. Size from
+        MSR-FUJI (0.6% unstripped, 0.06% stripped), rate from Xe-135 decay alone (552 min half-life).
+      duration_s: 144000.0
+      time_step_s: 1.0
+      events:
+        - { time_s: 3600.0, gas_stripping_efficiency: 0.0 }
+        - { time_s: 3600.0, exponential_time_constant_s: 47782.0, reactivity_step_pcm: -540.0 }
+    - name: xenon_removal_outage_and_recovery
+      basis: >-
+        Assumption: as loss_of_xenon_removal for 24 h, after which stripping restores the reactivity with a 1 h constant.
+      duration_s: 172800.0
+      time_step_s: 1.0
+      events:
+        - { time_s: 3600.0, gas_stripping_efficiency: 0.0 }
+        - { time_s: 3600.0, exponential_time_constant_s: 47782.0, reactivity_step_pcm: -540.0 }
+        - { time_s: 90000.0, gas_stripping_efficiency: 0.9 }
+        - { time_s: 90000.0, exponential_time_constant_s: 3600.0, reactivity_step_pcm: 0.0 }
+    - name: three_day_load_following
+      basis: >-
+        Source: 14-1-8-1 hour day between 100% and 50% power (MSR-FUJI, Shimazu and Yoshioka 2025). Assumption: rod
+        reactivity tuned so that this model holds half power at the nominal fuel temperature.
+      duration_s: 259200.0
+      time_step_s: 1.0
+      schedule:
+        period_s: 86400.0
+        cycles: 3
+        events:
+          - { time_s: 50400.0, ramp_s: 3600.0, heat_sink_fraction: 0.5, reactivity_step_pcm: -232.0 }
+          - { time_s: 82800.0, ramp_s: 3600.0, heat_sink_fraction: 1.0, reactivity_step_pcm: 0.0 }
 depletion:
   chain: thorium_u233_cleanup_proxy
   cleanup_scenario: flagship_online_cleanup

@@ -62,6 +62,9 @@ jobs:
           pip install --no-deps --no-build-isolation -e .
 
       - name: Run test suite
+        # The OpenCL kernels run on the CPU driver from the dev extras.
+        env:
+          THORIUM_OPENCL_DEVICE_TYPE: cpu
         run: pytest -m "not slow and not hardware" --cov --cov-report=term
 
       - name: QA traceability check

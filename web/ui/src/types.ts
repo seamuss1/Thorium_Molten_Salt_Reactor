@@ -104,7 +104,7 @@ export interface SimulationDraft {
   sweep_dtype: SweepDtype;
 }
 
-export type SweepBackend = "auto" | "numpy" | "torch-cpu" | "torch-xpu";
+export type SweepBackend = "auto" | "opencl" | "numpy" | "torch-cpu" | "torch-xpu" | "torch-cuda";
 export type SweepDtype = "float32" | "float64";
 
 /** Mirrors `transient_sweep_summary` in src/thorium_reactor/transient_sweep.py. */

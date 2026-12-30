@@ -93,7 +93,7 @@ class CaseDetail(CaseSummary):
     benchmark_path: str | None = None
 
 
-SWEEP_BACKENDS = ("auto", "numpy", "torch-cpu", "torch-xpu")
+SWEEP_BACKENDS = ("auto", "opencl", "numpy", "torch-cpu", "torch-xpu", "torch-cuda")
 SWEEP_DTYPES = ("float32", "float64")
 
 
@@ -104,14 +104,13 @@ class SimulationDraft(BaseModel):
     patch: dict[str, Any] = Field(default_factory=dict)
     phases: list[str] = Field(default_factory=lambda: ["run", "validate", "report"])
     scenario: str | None = None
-    # The old 65,536 ceiling sat exactly where GPU offload stops paying for
-    # itself, so a browser sweep could never reach the regime the accelerator
-    # exists for. The bound now tracks what the device can actually hold.
+    # High enough for a browser sweep to occupy several GPUs. The bound tracks
+    # what a device can hold.
     sweep_samples: int = Field(default=DEFAULT_TRANSIENT_SWEEP_SAMPLES, ge=1, le=MAX_TRANSIENT_SWEEP_SAMPLES)
     sweep_seed: int = Field(default=42, ge=0, le=4294967295)
     # "python" is deliberately absent: the pure-Python reference integrator is
     # orders of magnitude slower and would blow the job budget from a browser.
-    sweep_backend: Literal["auto", "numpy", "torch-cpu", "torch-xpu"] = "auto"
+    sweep_backend: Literal["auto", "opencl", "numpy", "torch-cpu", "torch-xpu", "torch-cuda"] = "auto"
     sweep_dtype: Literal["float32", "float64"] = "float32"
 
 

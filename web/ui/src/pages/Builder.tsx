@@ -8,15 +8,16 @@ import { PanelError, PanelLoading } from "../components/StateBlock";
 import type { DraftValidationResponse, EditableParameter, SimulationDraft, SweepBackend, SweepDtype } from "../types";
 
 const backendOptions: Array<{ value: SweepBackend; label: string; hint: string }> = [
-  { value: "auto", label: "Automatic", hint: "GPU when one is available, otherwise CPU" },
-  { value: "torch-xpu", label: "GPU (Intel XPU)", hint: "Fails if no XPU device is present" },
+  { value: "auto", label: "Automatic", hint: "GPU for large ensembles when one is available, otherwise CPU" },
+  { value: "opencl", label: "GPU (OpenCL)", hint: "Runs whole trajectories on the GPU; fails if no OpenCL GPU is present" },
+  { value: "torch-xpu", label: "GPU (Intel, PyTorch)", hint: "Fails if no Intel GPU is present" },
+  { value: "torch-cuda", label: "GPU (NVIDIA, PyTorch)", hint: "Fails if no NVIDIA GPU is present" },
   { value: "numpy", label: "CPU (NumPy)", hint: "Always available" },
   { value: "torch-cpu", label: "CPU (PyTorch)", hint: "For comparing against the GPU path" }
 ];
 
-// Ensembles below ~131,072 do not amortize the GPU's per-step overhead, so the
-// form says so rather than letting people pick a size the device can't help.
-const GPU_EFFICIENT_SAMPLE_FLOOR = 131072;
+// Mirrors accelerators.GPU_EFFICIENT_SAMPLE_FLOOR: below it "auto" stays on the CPU.
+const GPU_EFFICIENT_SAMPLE_FLOOR = 8192;
 const MAX_SWEEP_SAMPLES = 4194304;
 
 const phaseOptions = [
@@ -212,8 +213,8 @@ export function Builder() {
               </label>
               <p className="field-hint">
                 {backendOptions.find((option) => option.value === sweepBackend)?.hint}
-                {sweepActive && sweepBackend !== "numpy" && sweepBackend !== "torch-cpu" && sweepSamples < GPU_EFFICIENT_SAMPLE_FLOOR
-                  ? ` — at ${sweepSamples.toLocaleString()} samples the GPU is barely faster than the CPU; ${GPU_EFFICIENT_SAMPLE_FLOOR.toLocaleString()} or more makes the difference count.`
+                {sweepActive && (sweepBackend === "torch-xpu" || sweepBackend === "torch-cuda") && sweepSamples < GPU_EFFICIENT_SAMPLE_FLOOR
+                  ? ` — below ${GPU_EFFICIENT_SAMPLE_FLOOR.toLocaleString()} samples the CPU is faster.`
                   : ""}
               </p>
             </div>

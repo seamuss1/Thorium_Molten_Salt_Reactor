@@ -67,8 +67,9 @@ One-shot wrapper, which picks the Compose service from the verb (`openmc` for
 ```
 
 Commands: `qa`, `build`, `run`, `validate`, `report`, `render`, `benchmark`,
-`verify-bundle`, `transient`, `transient-sweep`, `uncertainty-sweep`,
-`transport`, `deplete`, `economics`.
+`verify-bundle`, `transient`, `transient-sweep`, `sensitivity`, `scenario-map`,
+`uncertainty-sweep`, `transport`, `deplete`, `economics`, `cavity`. The last takes a case
+from `configs/cavity` and needs an OpenCL GPU.
 
 ## Web Interface
 
@@ -183,7 +184,7 @@ exists and every declared test function is defined. Deleting or renaming a
 declared file or test function fails CI unless `qa/requirements.yaml` and
 `qa/requirements_traceability_matrix.csv` are edited in the same commit.
 `tests/test_qa.py` also asserts at least 10 requirements and that matrix rows
-equal the requirement count; there are exactly 10, so removing another one
+equal the requirement count; there are 11, so removing more than one
 means revisiting that test.
 
 ## Notes

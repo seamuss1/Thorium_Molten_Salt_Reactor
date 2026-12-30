@@ -2,12 +2,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 
+from thorium_reactor.accelerators import (
+    ENSEMBLE_BACKENDS,
+    ENSEMBLE_GPU_BACKENDS,
+    SUPPORTED_ARRAY_BACKENDS,
+    VECTOR_ARRAY_BACKENDS,
+    BackendUnavailable,
+)
 from thorium_reactor.benchmark_evidence import (
     materialize_benchmark_evidence,
     merge_benchmark_evidence_into_quality,
@@ -36,19 +45,122 @@ from thorium_reactor.paths import (
 from thorium_reactor.qa import build_requirements_summary
 from thorium_reactor.reporting.plots import generate_summary_plots, generate_validation_plot, load_plot_manifest
 from thorium_reactor.reporting.reports import build_presentation_qa, generate_report
+from thorium_reactor.scenario_map import DEFAULT_MAP_SAMPLES, MAX_MAP_SAMPLES, MIN_MAP_SAMPLES, MapAxis
+from thorium_reactor.sensitivity import (
+    DEFAULT_BASE_SAMPLES,
+    DEFAULT_REPLICATES,
+    MAX_BASE_SAMPLES,
+    MIN_BASE_SAMPLES,
+    OUTCOMES,
+)
 from thorium_reactor.sidecar_schemas import validate_bundle_sidecars
 from thorium_reactor.transient_sweep import DEFAULT_TRANSIENT_SWEEP_SAMPLES
+from thorium_reactor.transport.convergence import MINIMUM_LEVELS
 from thorium_reactor.uncertainty import DEFAULT_UNCERTAINTY_SWEEP_SAMPLES
 
 NATIVE_ADVANCED_COMMANDS = ("transport", "deplete")
 UNCERTAINTY_COMMANDS = ("uncertainty-sweep",)
+OUTCOME_NAMES = tuple(outcome.name for outcome in OUTCOMES)
+SCENARIO_COMMANDS = ("transient", "transient-sweep", "sensitivity", "scenario-map")
 EXTEND_EXISTING_RUN_COMMANDS = (
-    "transient",
-    "transient-sweep",
+    *SCENARIO_COMMANDS,
     "economics",
     *UNCERTAINTY_COMMANDS,
     *NATIVE_ADVANCED_COMMANDS,
 )
+
+
+def _device_count(value: str) -> int | str:
+    if value == "auto":
+        return value
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is neither 'auto' nor a positive number")
+    return int(value)
+
+
+def _base_samples(value: str) -> int | str:
+    if value == "max":
+        return value
+    count = int(value) if value.isdigit() else 0
+    if not MIN_BASE_SAMPLES <= count <= MAX_BASE_SAMPLES or count & (count - 1):
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is neither 'max' nor a power of two from {MIN_BASE_SAMPLES} to {MAX_BASE_SAMPLES}"
+        )
+    return count
+
+
+def _severities(value: str) -> list[float]:
+    try:
+        levels = [float(item) for item in value.split(",")]
+    except ValueError:
+        levels = []
+    if not levels or any(not 0.0 < level < float("inf") for level in levels):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a comma-separated list of positive numbers")
+    return list(dict.fromkeys(levels))
+
+
+def _seed(value: str) -> int:
+    if not value.isdigit():
+        raise argparse.ArgumentTypeError(f"{value!r} is not a non-negative number")
+    return int(value)
+
+
+def _map_axis(value: str) -> MapAxis:
+    try:
+        return MapAxis.parse(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _map_samples(value: str) -> int:
+    count = int(value) if value.isdigit() else 0
+    if not MIN_MAP_SAMPLES <= count <= MAX_MAP_SAMPLES or count & (count - 1):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a power of two from {MIN_MAP_SAMPLES} to {MAX_MAP_SAMPLES}")
+    return count
+
+
+def _outcome_limit(value: str) -> tuple[str, float]:
+    name, _, limit = value.partition("=")
+    if name not in OUTCOME_NAMES:
+        raise argparse.ArgumentTypeError(f"{name!r} is not an outcome; choose from {', '.join(OUTCOME_NAMES)}")
+    try:
+        number = float(limit)
+    except ValueError:
+        number = math.nan
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError(f"{value!r} is not of the form outcome=number")
+    return name, number
+
+
+def _refinement(value: str) -> int:
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a positive whole number")
+    return int(value)
+
+
+def _convergence_levels(value: str) -> int:
+    if not value.isdigit() or int(value) < MINIMUM_LEVELS:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number of at least {MINIMUM_LEVELS}")
+    return int(value)
+
+
+def _replicates(value: str) -> int:
+    if not value.isdigit() or int(value) < 2:
+        raise argparse.ArgumentTypeError("at least two replicates are needed for a confidence interval")
+    return int(value)
+
+
+def _add_accelerator_arguments(command: argparse.ArgumentParser, *, backends: Sequence[str]) -> None:
+    command.add_argument("--backend", default="auto", choices=["auto", *backends], help="Array backend.")
+    command.add_argument(
+        "--dtype", default="float32", choices=["float32", "float64"], help="Array dtype for vector backends."
+    )
+    command.add_argument(
+        "--devices",
+        default="auto",
+        type=_device_count,
+        help="GPUs to share the ensemble: 'auto' (default) or a number.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,8 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
         "render",
         "benchmark",
         "verify-bundle",
-        "transient",
-        "transient-sweep",
+        *SCENARIO_COMMANDS,
         *UNCERTAINTY_COMMANDS,
         *NATIVE_ADVANCED_COMMANDS,
         "economics",
@@ -90,14 +201,82 @@ def build_parser() -> argparse.ArgumentParser:
                 help="Number of ensemble trajectories to evaluate.",
             )
             command.add_argument("--seed", type=int, default=42, help="Random seed for the ensemble perturbations.")
+            _add_accelerator_arguments(command, backends=SUPPORTED_ARRAY_BACKENDS)
+        if command_name == "sensitivity":
+            command.add_argument(
+                "--scenario", default=None, help="Named transient scenario, or 'all' for every one the case declares."
+            )
+            command.add_argument(
+                "--severity",
+                type=_severities,
+                default=[1.0],
+                help="Comma-separated factors on how far each event departs from nominal, for example 0.5,1,1.5.",
+            )
+            command.add_argument(
+                "--base-samples",
+                type=_base_samples,
+                default=DEFAULT_BASE_SAMPLES,
+                help="Power of two, or 'max' for the most one GPU can hold. Each costs 13 trajectories.",
+            )
+            command.add_argument(
+                "--replicates",
+                type=_replicates,
+                default=DEFAULT_REPLICATES,
+                help="Independent repeats, from which the confidence intervals come.",
+            )
+            command.add_argument("--seed", type=_seed, default=42, help="Random seed for the Sobol scrambles.")
+            _add_accelerator_arguments(command, backends=ENSEMBLE_BACKENDS)
+        if command_name == "scenario-map":
+            command.add_argument("--scenario", default=None, help="Named transient scenario from the case config.")
+            command.add_argument(
+                "--vary",
+                type=_map_axis,
+                action="append",
+                required=True,
+                metavar="KEY=START:STOP:COUNT",
+                help="Event key to vary, or 'severity'. Give it once or twice; a list of values also works.",
+            )
+            command.add_argument(
+                "--samples",
+                type=_map_samples,
+                default=DEFAULT_MAP_SAMPLES,
+                help="Trajectories per point, a power of two.",
+            )
+            command.add_argument(
+                "--limit",
+                type=_outcome_limit,
+                action="append",
+                default=[],
+                metavar="OUTCOME=VALUE",
+                help="Also report how likely an outcome is to exceed a value, for example peak_fuel_temperature_c=750.",
+            )
+            command.add_argument("--seed", type=_seed, default=42, help="Random seed for the Sobol scramble.")
+            _add_accelerator_arguments(command, backends=ENSEMBLE_BACKENDS)
+        if command_name == "transport":
             command.add_argument(
                 "--backend",
                 default="auto",
-                choices=["auto", "python", "numpy", "torch-cpu", "torch-xpu"],
-                help="Array backend for transient ensemble integration.",
+                choices=["auto", "opencl", *VECTOR_ARRAY_BACKENDS],
+                help="Backend. 'auto' uses a GPU for refined meshes and long runs; always float64.",
             )
             command.add_argument(
-                "--dtype", default="float32", choices=["float32", "float64"], help="Array dtype for vector backends."
+                "--devices",
+                type=_device_count,
+                default="auto",
+                help="GPUs to split the fields over. 'auto' uses every matching one once each has enough to do.",
+            )
+            command.add_argument(
+                "--refine",
+                type=_refinement,
+                default=1,
+                help="Split every cell of the case's mesh this many times each way.",
+            )
+            command.add_argument(
+                "--convergence-levels",
+                type=_convergence_levels,
+                default=None,
+                metavar="N",
+                help="Solve on N meshes, each twice as fine as the last, and report the discretization error.",
             )
         if command_name == "uncertainty-sweep":
             command.add_argument(
@@ -134,6 +313,18 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="Run the benchmark case through the Docker Compose openmc service instead of the local runtime",
             )
+    cavity = subparsers.add_parser(
+        "cavity", help="Run a coupled 3D flow and neutron problem from configs/cavity on OpenCL GPUs."
+    )
+    cavity.add_argument("case", help="Name of a file in configs/cavity, without its extension.")
+    cavity.add_argument("--run-id", default=None)
+    cavity.add_argument(
+        "--cells", type=_refinement, default=None, help="Cells along x instead of the case's; the shape is kept."
+    )
+    cavity.add_argument("--duration", type=float, default=None, help="Seconds of events instead of the case's.")
+    cavity.add_argument(
+        "--devices", type=_device_count, default="auto", help="Number of equal GPUs to share the box, or auto."
+    )
     return parser
 
 
@@ -163,6 +354,12 @@ def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(effective_argv)
+    if (
+        args.command in ("transient-sweep", "sensitivity", "scenario-map", "transport")
+        and args.devices not in ("auto", 1)
+        and args.backend not in ("auto", *ENSEMBLE_GPU_BACKENDS)
+    ):
+        parser.error(f"--devices {args.devices} needs GPUs, but --backend {args.backend} runs on the CPU only")
 
     repo_root = args.repo_root.resolve() if args.repo_root else discover_repo_root()
     if args.command == "qa":
@@ -180,12 +377,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: {error}")
         return 0 if summary["passed"] else 1
 
+    if args.command == "cavity":
+        return _run_cavity(args, repo_root)
+
     creates_bundle = args.command in {
         "build",
         "run",
         "benchmark",
-        "transient",
-        "transient-sweep",
+        *SCENARIO_COMMANDS,
         "economics",
         *UNCERTAINTY_COMMANDS,
         *NATIVE_ADVANCED_COMMANDS,
@@ -208,13 +407,16 @@ def main(argv: list[str] | None = None) -> int:
                 inputs = ensure_bundle_inputs(repo_root, bundle, inputs.config)
         if bundle is None:
             config = load_case_config(case_config_path(repo_root, args.case))
-            if args.command in {"transient", "transient-sweep"}:
+            if args.command in SCENARIO_COMMANDS and not (args.command == "sensitivity" and args.scenario == "all"):
                 validate_transient_scenario(config.data.get("transient", {}), args.scenario)
             bundle = _load_or_create_bundle(repo_root, config.name, args.run_id, allow_existing=allow_existing)
             inputs = ensure_bundle_inputs(repo_root, bundle, config)
     except (ConfigError, FileNotFoundError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+
+    from thorium_reactor.ensemble_kernel import ShardMergeError
+    from thorium_reactor.transient_sweep import NumericalHealthError
 
     config = inputs.config
     benchmark = inputs.benchmark
@@ -350,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 backend=args.backend,
                 dtype=args.dtype,
+                devices=args.devices,
                 provenance=provenance,
             )
             bundle.write_json("summary.json", summary)
@@ -366,10 +569,115 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(bundle.root)
             print(transient_sweep["backend"])
-            device = (transient_sweep.get("backend_report") or {}).get("details") or {}
-            if device.get("device"):
-                print(f"{device['device']} ({device.get('dtype', '')})".strip())
+            device = summary["transient_sweep"].get("device")
+            if device:
+                print(f"{device} ({transient_sweep['dtype']})")
             print(transient_sweep["metrics"]["peak_power_fraction_p95"])
+            return 0
+
+        if args.command == "sensitivity":
+            from thorium_reactor.sensitivity import run_sensitivity_case
+
+            summary_path = bundle.root / "summary.json"
+            if summary_path.exists():
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            else:
+                summary = run_case(
+                    config,
+                    bundle,
+                    benchmark=benchmark,
+                    solver_enabled=False,
+                    provenance=provenance,
+                    repo_root=repo_root,
+                )
+            sensitivity = run_sensitivity_case(
+                config,
+                bundle,
+                summary,
+                scenario=args.scenario,
+                severities=args.severity,
+                base_samples=args.base_samples,
+                replicates=args.replicates,
+                seed=args.seed,
+                backend=args.backend,
+                dtype=args.dtype,
+                devices=args.devices,
+                provenance=provenance,
+            )
+            bundle.write_json("summary.json", summary)
+            refresh_bundle_artifact_statuses(bundle, summary=summary)
+            _finish_cli_stage(
+                bundle,
+                args.command,
+                stage_command,
+                stage_started_utc,
+                stage_artifacts_before,
+                provenance,
+                summary=summary,
+            )
+            print(bundle.root)
+            print(f"{summary['transient_sensitivity']['device']} ({sensitivity['dtype']})")
+            print(f"{sensitivity['design']['trajectories']:,} trajectories")
+            for case in summary["transient_sensitivity"]["cases"]:
+                fuel = case["outcomes"]["peak_fuel_temperature_c"]
+                drivers = ", ".join(
+                    f"{item['parameter']} {item['total_effect']['estimate']:.2f}" for item in fuel["drivers"]
+                )
+                tail = fuel["adverse_tail"]
+                print(
+                    f"{case['scenario']} x{case['severity']:g}: peak fuel {tail['level']} {tail['value']:.1f} C, "
+                    f"{tail['farthest_level']} {tail['farthest_value']:.1f} C; driven by {drivers or 'nothing'}"
+                )
+            return 0
+
+        if args.command == "scenario-map":
+            from thorium_reactor.scenario_map import run_scenario_map_case
+
+            summary_path = bundle.root / "summary.json"
+            if summary_path.exists():
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            else:
+                summary = run_case(
+                    config,
+                    bundle,
+                    benchmark=benchmark,
+                    solver_enabled=False,
+                    provenance=provenance,
+                    repo_root=repo_root,
+                )
+            scenario_map = run_scenario_map_case(
+                config,
+                bundle,
+                summary,
+                axes=args.vary,
+                scenario=args.scenario,
+                samples=args.samples,
+                limits=dict(args.limit),
+                seed=args.seed,
+                backend=args.backend,
+                dtype=args.dtype,
+                devices=args.devices,
+                provenance=provenance,
+            )
+            bundle.write_json("summary.json", summary)
+            generate_summary_plots(bundle, summary)
+            refresh_bundle_artifact_statuses(bundle, summary=summary)
+            _finish_cli_stage(
+                bundle,
+                args.command,
+                stage_command,
+                stage_started_utc,
+                stage_artifacts_before,
+                provenance,
+                summary=summary,
+            )
+            print(bundle.root)
+            print(f"{summary['scenario_map']['device']} ({scenario_map['dtype']})")
+            print(f"{scenario_map['points']:,} points, {scenario_map['trajectories']:,} trajectories")
+            fuel = summary["scenario_map"]["outcomes"]["peak_fuel_temperature_c"]
+            for word in ("mildest", "worst"):
+                where = ", ".join(f"{key}={value:g}" for key, value in fuel[f"{word}_at"].items())
+                print(f"{word}: peak fuel {fuel['level']} {fuel[word]:.1f} C at {where}")
             return 0
 
         if args.command == "uncertainty-sweep":
@@ -454,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "transport":
-            from thorium_reactor.transport import run_transport_case
+            from thorium_reactor.transport import run_transport_case, run_transport_convergence_case
 
             summary_path = bundle.root / "summary.json"
             if summary_path.exists():
@@ -468,7 +776,22 @@ def main(argv: list[str] | None = None) -> int:
                     provenance=provenance,
                     repo_root=repo_root,
                 )
-            transport = run_transport_case(config, bundle, summary)
+            studied = args.convergence_levels is not None
+            if studied:
+                transport = run_transport_convergence_case(
+                    config,
+                    bundle,
+                    summary,
+                    levels=args.convergence_levels,
+                    refine=args.refine,
+                    backend=args.backend,
+                    devices=args.devices,
+                )
+            else:
+                transport = run_transport_case(
+                    config, bundle, summary, backend=args.backend, devices=args.devices, refine=args.refine
+                )
+            section = "transport_convergence" if studied else "transport_solver"
             if transport.get("status") != "completed":
                 _finish_cli_stage(
                     bundle,
@@ -479,8 +802,10 @@ def main(argv: list[str] | None = None) -> int:
                     provenance,
                     summary=summary,
                     status="failed",
+                    device_section=section,
                 )
-                print("Transport failed numerical acceptance; inspect transport_summary.json.", file=sys.stderr)
+                artifact = "transport_convergence.json" if studied else "transport_summary.json"
+                print(f"Transport failed numerical acceptance; inspect {artifact}.", file=sys.stderr)
                 return 1
             generate_summary_plots(bundle, summary)
             refresh_bundle_artifact_statuses(bundle, summary=summary)
@@ -492,10 +817,21 @@ def main(argv: list[str] | None = None) -> int:
                 stage_artifacts_before,
                 provenance,
                 summary=summary,
+                device_section=section,
             )
             print(bundle.root)
             print(transport["status"])
-            print(transport["conservation_residual"])
+            if studied:
+                statuses = ", ".join(f"{count} {name}" for name, count in transport["outputs_by_status"].items())
+                largest = transport["largest_gci_fraction"]
+                print(f"{transport['output_count']} outputs: {statuses}")
+                print(
+                    "largest grid convergence index: "
+                    + ("none" if largest is None else f"{100 * largest:.3g}%")
+                    + f" over {transport['outputs_with_gci_fraction']} outputs"
+                )
+            else:
+                print(transport["conservation_residual"])
             return 0
 
         if args.command == "deplete":
@@ -848,6 +1184,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception:
             pass
+        if isinstance(exc, (BackendUnavailable, ConfigError, NumericalHealthError, ShardMergeError)) or (
+            # A map's axes can only be checked against the scenario's events.
+            args.command == "scenario-map" and isinstance(exc, ValueError)
+        ):
+            print(str(exc), file=sys.stderr)
+            return 1
         raise
 
 
@@ -1042,6 +1384,31 @@ def _stage_command_from_argv(argv: list[str] | None, command: str) -> list[str]:
     return [command]
 
 
+def _run_cavity(args: argparse.Namespace, repo_root: Path) -> int:
+    from thorium_reactor.accelerators import BackendUnavailable
+    from thorium_reactor.cavity.results import run_cavity_case
+
+    try:
+        bundle, summary = run_cavity_case(
+            repo_root,
+            args.case,
+            run_id=args.run_id,
+            cells=args.cells,
+            duration_s=args.duration,
+            devices=args.devices,
+            report=lambda message: print(message, flush=True),
+        )
+    except (BackendUnavailable, ConfigError, FileExistsError, FloatingPointError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    print(bundle.root)
+    print(
+        f"{summary['device_count']} x {summary['device']}, {summary['cells_total']:,} cells, {summary['steps']:,} steps"
+    )
+    print(f"heat unaccounted for: {100 * summary['heat_closure_fraction']:.3g}% of what was produced")
+    return 0
+
+
 def _finish_cli_stage(
     bundle: ResultBundle,
     stage: str,
@@ -1054,6 +1421,7 @@ def _finish_cli_stage(
     status: str | None = None,
     repo_root: Path | None = None,
     message: str | None = None,
+    device_section: str | None = None,
 ) -> None:
     summary = summary if isinstance(summary, dict) else {}
     _persist_refreshed_artifact_status(bundle, summary)
@@ -1071,7 +1439,32 @@ def _finish_cli_stage(
         method_tier=_method_tier_from_summary(summary),
         repo_root=stage_repo_root,
         message=message,
+        device=_stage_device(stage, summary, device_section),
     )
+
+
+#: Stages that can run on an accelerator, and the summary section that says which.
+ACCELERATED_STAGE_SECTIONS = {
+    "transient-sweep": "transient_sweep",
+    "sensitivity": "transient_sensitivity",
+    "scenario-map": "scenario_map",
+    "transport": "transport_solver",
+}
+
+
+def _stage_device(stage: str, summary: dict[str, object], section_name: str | None = None) -> str | None:
+    """What a stage computed on, or None if it never leaves the process's own device.
+
+    A stage that failed before reporting its device may have failed because of
+    it, so that is recorded as unknown rather than as the CPU.
+    """
+    if stage not in ACCELERATED_STAGE_SECTIONS:
+        return None
+    section = summary.get(section_name or ACCELERATED_STAGE_SECTIONS[stage])
+    device = section.get("device") if isinstance(section, dict) else None
+    if not isinstance(device, str):
+        return "unknown"
+    return "host-cpu" if device == "cpu" else device
 
 
 def _persist_refreshed_artifact_status(bundle: ResultBundle, summary: dict[str, object]) -> dict[str, object]:

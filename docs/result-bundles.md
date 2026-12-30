@@ -43,7 +43,10 @@ Explicit solver execution failures return nonzero CLI status for benchmarks.
 | `render` | Extends latest or selected bundle | `geometry/exports/*.png`, `*.svg`, `*.obj`, `*.stl`, `*.gltf`, `*_mesh_validation.json`, `render_assets.json` |
 | `transient` | Extends or creates bundle | `transient.json`, transient metrics folded into `summary.json`, transient plots after report |
 | `transient-sweep` | Extends or creates bundle | `transient_sweep.json`, p05/p50/p95 metrics, backend report, envelope plots |
-| `transport` | Extends or creates bundle | `transport_mesh.json`, `transport_summary.json`, `transport_solution.npz`, finite-volume metrics folded into `summary.json` |
+| `sensitivity` | Extends or creates bundle | `transient_sensitivity.json`: distributions of peak and final values, Sobol indices with confidence intervals, backend report |
+| `cavity` | Creates a bundle of its own | `cavity_run.json`, `cavity_summary.json`, `cavity_history.csv`, `cavity_frames.npz` and plots, for a case from `configs/cavity`; see [coupled-cavity.md](coupled-cavity.md) |
+| `scenario-map` | Extends or creates bundle | `scenario_map.json`: the distribution of every outcome at each point of a grid of event values, and a heatmap of peak fuel temperature |
+| `transport` | Extends or creates bundle | `transport_mesh.json`, `transport_summary.json`, `transport_solution.npz`, finite-volume metrics folded into `summary.json`; with `--convergence-levels`, `transport_convergence.json` instead |
 | `deplete` | Extends or creates bundle | `depletion_chain.json`, `depletion_summary.json`, `depletion_history.json`, `depletion_matrix.npz`, depletion metrics folded into `summary.json` |
 | `economics` | Extends or creates bundle | `finance.json`, `schedule.json`, `cash_flow.csv`, `cost_breakdown.csv`, `project_plan.json`, finance plots |
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from thorium_reactor.capabilities import BALANCE_OF_PLANT, THERMAL_NETWORK, validate_case_capability
@@ -10,6 +11,7 @@ from thorium_reactor.chemistry import (
     corrosion_index_from_state,
 )
 from thorium_reactor.config import validate_transient_scenario
+from thorium_reactor.history import history_grid
 from thorium_reactor.precursors import (
     build_initial_precursor_state,
     estimate_external_loop_residence_time,
@@ -19,7 +21,13 @@ from thorium_reactor.precursors import (
     step_precursor_state,
     summarize_precursor_state,
 )
-from thorium_reactor.time_grid import apply_events, transient_intervals
+from thorium_reactor.time_grid import (
+    NOMINAL_CONTROLS,
+    apply_events,
+    expand_events,
+    repeat_schedule,
+    transient_intervals,
+)
 
 DEFAULT_TRANSIENT_MODEL = "reduced_order_transient_proxy"
 
@@ -85,7 +93,7 @@ def run_transient_case(
     payload = {
         "case": config.name,
         "model": DEFAULT_TRANSIENT_MODEL,
-        "scenario": scenario,
+        "scenario": scenario_record(scenario),
         "baseline": baseline,
         "depletion": depletion,
         "chemistry": chemistry,
@@ -159,6 +167,8 @@ def _resolve_scenario(transient_config: dict[str, Any], scenario_name: str | Non
     events = selected.get("events", [])
     if not isinstance(events, list):
         events = []
+    if selected.get("schedule"):
+        events = [*events, *repeat_schedule(selected["schedule"])]
     normalized_events = sorted(
         [
             {
@@ -170,12 +180,33 @@ def _resolve_scenario(transient_config: dict[str, Any], scenario_name: str | Non
         ],
         key=lambda item: item["time_s"],
     )
-    return {
+    duration_s = float(selected.get("duration_s", transient_config.get("duration_s", 120.0)))
+    time_step_s = float(selected.get("time_step_s", transient_config.get("time_step_s", 1.0)))
+    events = expand_events(normalized_events, duration_s, time_step_s)
+    resolved = {
         "name": str(selected.get("name", scenario_name or "steady_state_hold")),
-        "duration_s": float(selected.get("duration_s", transient_config.get("duration_s", 120.0))),
-        "time_step_s": float(selected.get("time_step_s", transient_config.get("time_step_s", 1.0))),
-        "events": normalized_events,
+        "duration_s": duration_s,
+        "time_step_s": time_step_s,
+        "events": events,
     }
+    if events is not normalized_events:
+        resolved["declared_events"] = normalized_events
+    if "basis" in selected:
+        resolved["basis"] = str(selected["basis"])
+    return resolved
+
+
+def scenario_record(scenario: Mapping[str, Any]) -> dict[str, Any]:
+    """A resolved scenario as a bundle stores it: with the events the case declares.
+
+    A ramp resolves into one event per time step, up to 158,000 of them in the
+    shipped scenarios, which the declaration reproduces.
+    """
+    record = dict(scenario)
+    declared = record.pop("declared_events", None)
+    if declared is not None:
+        record["events"] = declared
+    return record
 
 
 def _build_transient_baseline(config: Any, summary: dict[str, Any]) -> dict[str, Any]:
@@ -296,16 +327,7 @@ def _integrate_transient(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     requested_dt = float(scenario["time_step_s"])
     duration_s = float(scenario["duration_s"])
-    controls = {
-        "reactivity_pcm": 0.0,
-        "flow_fraction": 1.0,
-        "heat_sink_fraction": 1.0,
-        "cleanup_multiplier": 1.0,
-        "sink_temp_offset_c": 0.0,
-        "redox_setpoint_shift_ev": 0.0,
-        "impurity_ingress_multiplier": 1.0,
-        "gas_stripping_efficiency": float(chemistry["gas_stripping_efficiency"]),
-    }
+    controls = {**NOMINAL_CONTROLS, "gas_stripping_efficiency": float(chemistry["gas_stripping_efficiency"])}
     steady_fuel_temp_c = float(baseline["hot_leg_temp_c"])
     steady_graphite_temp_c = float(baseline["average_primary_temp_c"])
     steady_coolant_temp_c = float(baseline["average_primary_temp_c"])
@@ -372,7 +394,9 @@ def _integrate_transient(
     peak_protactinium_inventory_fraction = protactinium_inventory_fraction
     peak_corrosion_index = corrosion_index
 
-    for start_s, time_s, dt in transient_intervals(duration_s, requested_dt, scenario["events"]):
+    grid = history_grid(scenario)
+    recorded = set(grid.recorded.tolist())
+    for step, (start_s, time_s, dt) in enumerate(transient_intervals(duration_s, requested_dt, scenario["events"])):
         dt_days = dt / 86400.0
         apply_events(controls, scenario["events"], start_s)
 
@@ -381,7 +405,7 @@ def _integrate_transient(
         cleanup_rate_s = _precursor_cleanup_rate_s(
             baseline=baseline,
             depletion=depletion,
-            cleanup_multiplier=_clamp(controls["cleanup_multiplier"], 0.0, 2.0),
+            cleanup_multiplier=controls["cleanup_multiplier"],
         )
         gas_stripping_efficiency = _clamp(controls["gas_stripping_efficiency"], 0.0, 1.0)
 
@@ -553,6 +577,8 @@ def _integrate_transient(
         )
         peak_corrosion_index = max(peak_corrosion_index, corrosion_index)
 
+        if step not in recorded:
+            continue
         history.append(
             {
                 "time_s": time_s,
@@ -583,8 +609,9 @@ def _integrate_transient(
     metrics = {
         "duration_s": duration_s,
         "time_step_s": requested_dt,
+        "step_count": len(grid.times_s),
         "history_points": len(history),
-        "event_count": len(scenario["events"]),
+        "event_count": len(scenario_record(scenario)["events"]),
         "peak_power_fraction": _round_float(peak_power_fraction),
         "final_power_fraction": _round_float(power_fraction),
         "peak_fuel_temperature_c": _round_float(peak_fuel_temp_c),

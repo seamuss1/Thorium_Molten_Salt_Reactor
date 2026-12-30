@@ -4,18 +4,31 @@ import importlib
 import math
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-SUPPORTED_ARRAY_BACKENDS = ("python", "numpy", "torch-cpu", "torch-xpu")
-VECTOR_ARRAY_BACKENDS = ("numpy", "torch-cpu", "torch-xpu")
+import numpy as np
+
+if TYPE_CHECKING:
+    from thorium_reactor.opencl_device import OpenCLDevice
+
+#: Array backends that compute on a GPU, in the order ``auto`` tries them.
+GPU_ARRAY_BACKENDS = ("torch-xpu", "torch-cuda")
+VECTOR_ARRAY_BACKENDS = ("numpy", "torch-cpu", *GPU_ARRAY_BACKENDS)
+#: What can integrate an ensemble. ``opencl`` runs whole trajectories in one
+#: kernel instead of launching array operations, so it comes first.
+ENSEMBLE_GPU_BACKENDS = ("opencl", *GPU_ARRAY_BACKENDS)
+ENSEMBLE_BACKENDS = ("opencl", *VECTOR_ARRAY_BACKENDS)
+SUPPORTED_ARRAY_BACKENDS = ("python", *ENSEMBLE_BACKENDS)
 SUPPORTED_DTYPES = ("float16", "bfloat16", "float32", "float64")
 DEFAULT_DTYPE = "float32"
 REFERENCE_DTYPE = "float64"
 
-# torch.quantile refuses inputs above 2**24 elements; above that we take the
-# explicit sort path instead of discovering the limit through an exception.
-TORCH_QUANTILE_MAX_ELEMENTS = 2**24
+#: Vector length above which sorting fields one by one beats one batched sort.
+#: On an Arc Pro B70 a batched sort of five float32 vectors takes 0.15 ms
+#: against 0.40 ms at 65,536 elements, and 2.5 ms against 1.7 ms at a million.
+SEPARATE_SORT_MIN_ELEMENTS = 262_144
 
 
 class BackendUnavailable(RuntimeError):
@@ -97,14 +110,15 @@ class ArrayBackend:
     name: str
     device_label: str
     dtype_name: str
+    device_index: int = 0
+    #: Reads that made the host wait for the device. A sweep is only fast when
+    #: this stays independent of the number of time steps.
+    host_transfers: int = 0
 
     def asarray(self, value: Any, *, dtype: str | None = None) -> Any:
         raise NotImplementedError
 
     def full(self, shape: tuple[int, ...], value: float) -> Any:
-        raise NotImplementedError
-
-    def zeros(self, shape: tuple[int, ...]) -> Any:
         raise NotImplementedError
 
     def ones(self, shape: tuple[int, ...]) -> Any:
@@ -120,51 +134,49 @@ class ArrayBackend:
         raise NotImplementedError
 
     def minimum(self, left: Any, right: Any) -> Any:
+        """Elementwise minimum of two arrays, propagating NaN."""
+        raise NotImplementedError
+
+    def tile(self, value: Any, repeats: int) -> Any:
+        """``repeats`` copies of a vector end to end, in memory of their own."""
         raise NotImplementedError
 
     def sum(self, value: Any, axis: int | None = None) -> Any:
         raise NotImplementedError
 
-    def stack(self, values: list[Any], axis: int = 0) -> Any:
+    def add_product(self, base: Any, left: Any, right: Any) -> Any:
+        """``base + left * right`` on arrays, as one kernel where the device has one."""
+        raise NotImplementedError
+
+    def add_scaled(self, base: Any, value: Any, scale: float) -> Any:
+        """``base + scale * value`` for a host scalar ``scale``."""
+        raise NotImplementedError
+
+    def lerp(self, current: Any, target: Any, weight: float) -> Any:
+        """``current + weight * (target - current)`` for a host scalar ``weight``."""
+        raise NotImplementedError
+
+    def order_statistics(self, fields: Sequence[Any], ranks: Sequence[int]) -> Any:
+        """Exact order statistics of several equal-length vectors.
+
+        Returns a device array of shape ``(len(fields), len(ranks))``. Ranks are
+        zero-based positions in ascending order, with NaN sorted last.
+        """
+        raise NotImplementedError
+
+    def extrema(self, fields: Sequence[Any]) -> Any:
+        """``(len(fields), 2)`` device array of each vector's minimum and maximum."""
+        raise NotImplementedError
+
+    def to_host(self, values: Sequence[Any]) -> list[np.ndarray]:
+        """Copy several device arrays to float64 host arrays in one transfer."""
         raise NotImplementedError
 
     def roll(self, value: Any, *, shift: int, axis: int) -> Any:
         raise NotImplementedError
 
-    def percentiles(self, value: Any, quantiles: tuple[float, float, float]) -> list[float]:
-        raise NotImplementedError
-
-    def percentiles_batch(self, values: list[Any], quantiles: tuple[float, float, float]) -> list[list[float]]:
-        """Percentiles for several arrays with a single host transfer.
-
-        The per-step history reduction needs five percentile triples. Doing them
-        one at a time costs five device synchronizations per time step; batching
-        them costs one.
-        """
-        return [self.percentiles(value, quantiles) for value in values]
-
-    def amax(self, value: Any) -> Any:
-        """Maximum as a *device* scalar, without transferring to the host.
-
-        Lets a caller fold a running extremum across many steps and pay a
-        single synchronization at the end instead of one per step.
-        """
-        raise NotImplementedError
-
     def amin(self, value: Any) -> Any:
-        """Minimum as a device scalar. See :meth:`amax`."""
-        raise NotImplementedError
-
-    def max_scalar(self, value: Any) -> float:
-        return self.scalar(self.amax(value))
-
-    def min_scalar(self, value: Any) -> float:
-        return self.scalar(self.amin(value))
-
-    def scalar(self, value: Any) -> float:
-        raise NotImplementedError
-
-    def to_host_list(self, value: Any) -> list[float]:
+        """Minimum as a device scalar, without a transfer to the host."""
         raise NotImplementedError
 
     def synchronize(self) -> None:
@@ -225,11 +237,45 @@ class NumpyBackend(ArrayBackend):
         resolved_dtype = getattr(self.xp, validate_dtype(dtype) if dtype else self.dtype_name)
         return self.xp.asarray(value, dtype=resolved_dtype)
 
+    def add_product(self, base: Any, left: Any, right: Any) -> Any:
+        product = left * right
+        if product.shape != base.shape:
+            return base + product
+        product += base
+        return product
+
+    def add_scaled(self, base: Any, value: Any, scale: float) -> Any:
+        scaled = value * scale
+        if scaled.shape != base.shape:
+            return base + scaled
+        scaled += base
+        return scaled
+
+    def lerp(self, current: Any, target: Any, weight: float) -> Any:
+        step = target - current
+        step *= weight
+        step += current
+        return step
+
+    def order_statistics(self, fields: Sequence[Any], ranks: Sequence[int]) -> Any:
+        positions = self.xp.asarray(ranks)
+        # Selection beats a full sort for a handful of ranks and loses to it for many.
+        unique = self.xp.unique(positions)
+        ordered = (
+            self.xp.partition(field, unique) if unique.size <= 16 else self.xp.sort(field, kind="stable")
+            for field in fields
+        )
+        return self.xp.stack([values[positions] for values in ordered])
+
+    def extrema(self, fields: Sequence[Any]) -> Any:
+        return self.xp.stack([self.xp.stack([field.min(), field.max()]) for field in fields])
+
+    def to_host(self, values: Sequence[Any]) -> list[np.ndarray]:
+        self.host_transfers += 1
+        return [np.array(value, dtype=np.float64) for value in values]
+
     def full(self, shape: tuple[int, ...], value: float) -> Any:
         return self.xp.full(shape, value, dtype=self.dtype)
-
-    def zeros(self, shape: tuple[int, ...]) -> Any:
-        return self.xp.zeros(shape, dtype=self.dtype)
 
     def normal(self, *, mean: float, sigma: float, shape: tuple[int, ...], seed_offset: int) -> Any:
         rng = self.xp.random.default_rng(self.seed + seed_offset)
@@ -242,47 +288,40 @@ class NumpyBackend(ArrayBackend):
         return self.xp.maximum(left, right)
 
     def minimum(self, left: Any, right: Any) -> Any:
-        return self.xp.minimum(left, right)
+        return np.minimum(left, right)
+
+    def tile(self, value: Any, repeats: int) -> Any:
+        return np.tile(value, repeats)
 
     def sum(self, value: Any, axis: int | None = None) -> Any:
         return self.xp.sum(value, axis=axis)
 
-    def stack(self, values: list[Any], axis: int = 0) -> Any:
-        return self.xp.stack([self.xp.asarray(value, dtype=self.dtype) for value in values], axis=axis)
-
     def roll(self, value: Any, *, shift: int, axis: int) -> Any:
         return self.xp.roll(value, shift=shift, axis=axis)
-
-    def percentiles(self, value: Any, quantiles: tuple[float, float, float]) -> list[float]:
-        raw = self.xp.percentile(value, self.xp.asarray([item * 100.0 for item in quantiles], dtype=self.dtype))
-        return [float(item) for item in self.to_host_list(raw)]
-
-    def amax(self, value: Any) -> Any:
-        return self.xp.max(value)
 
     def amin(self, value: Any) -> Any:
         return self.xp.min(value)
 
-    def scalar(self, value: Any) -> float:
-        if hasattr(value, "item"):
-            value = value.item()
-        return float(value)
 
-    def to_host_list(self, value: Any) -> list[float]:
-        # Flattened, matching TorchBackend, so callers can index the result the
-        # same way on either backend.
-        if hasattr(value, "reshape"):
-            raw = self.xp.asarray(value).reshape(-1).tolist()
-        else:
-            raw = value if isinstance(value, list) else [value]
-        if isinstance(raw, (int, float)):
-            return [float(raw)]
-        return [float(item) for item in raw]
+def _load_intel_extension() -> str:
+    """Import IPEX if present, and return why it was not for an error message.
+
+    Modern torch XPU builds do not need it. Its absence is only worth a mention
+    when no XPU turns up either.
+    """
+    try:
+        importlib.import_module("intel_extension_for_pytorch")
+    except ImportError as exc:
+        return f" (intel_extension_for_pytorch: {type(exc).__name__}: {exc})"
+    return ""
 
 
 class TorchBackend(ArrayBackend):
-    def __init__(self, *, device: str, dtype_name: str, seed: int) -> None:
-        if device not in {"cpu", "xpu"}:
+    #: ``torch.xpu`` or ``torch.cuda``, which share the calls used here; None on the CPU.
+    _gpu: Any = None
+
+    def __init__(self, *, device: str, dtype_name: str, seed: int, device_index: int = 0) -> None:
+        if device not in {"cpu", "xpu", "cuda"}:
             raise BackendUnavailable(f"Unsupported torch device: {device}")
         self.dtype_name = validate_dtype(dtype_name)
 
@@ -302,32 +341,55 @@ class TorchBackend(ArrayBackend):
             "bfloat16": self.torch.bfloat16,
         }[self.dtype_name]
 
-        if device == "xpu":
-            self.ipex_import_error: str | None = None
+        self.name = f"torch-{device}"
+        if device != "cpu":
+            detail = _load_intel_extension() if device == "xpu" else ""
+            gpu = getattr(self.torch, device, None)
+            if gpu is None or not gpu.is_available():
+                raise BackendUnavailable(f"PyTorch {device.upper()} is not available.{detail}")
+            visible = int(gpu.device_count())
+            if not 0 <= device_index < visible:
+                raise BackendUnavailable(f"{device.upper()} device {device_index} does not exist; {visible} visible.")
+            self._gpu = gpu
+            self.device_index = device_index
+            self.device = self.torch.device(device, device_index)
             try:
-                importlib.import_module("intel_extension_for_pytorch")
-            except ImportError as exc:
-                # Modern torch XPU builds do not need IPEX; record why it was
-                # absent rather than hiding it behind "XPU is not available".
-                self.ipex_import_error = f"{type(exc).__name__}: {exc}"
-            if not hasattr(self.torch, "xpu") or not self.torch.xpu.is_available():
-                detail = f" (intel_extension_for_pytorch: {self.ipex_import_error})" if self.ipex_import_error else ""
-                raise BackendUnavailable(f"PyTorch XPU is not available.{detail}")
-            self.device = self.torch.device("xpu")
-            self.name = "torch-xpu"
-            try:
-                self.device_label = self.torch.xpu.get_device_name(0)
+                self.device_label = gpu.get_device_name(device_index)
             except Exception:
-                self.device_label = "xpu"
+                self.device_label = device
+            if self.dtype_name == "float64" and not self.supports_float64():
+                raise BackendUnavailable(
+                    f"{self.device_label} has no float64 support. Use --dtype float32 or a CPU backend."
+                )
         else:
             self.device = self.torch.device("cpu")
-            self.name = "torch-cpu"
             self.device_label = "cpu"
 
         # A local generator, so constructing a backend does not perturb the
         # global torch RNG that other code in this process may depend on.
         self.generator = self.torch.Generator(device=self.device)
         self.generator.manual_seed(seed)
+        self._rank_cache: tuple[tuple[int, ...], Any] | None = None
+
+    def supports_float64(self) -> bool:
+        """Every CUDA device has float64; some Intel integrated GPUs do not."""
+        if self._gpu is None:
+            return True
+        try:
+            return bool(getattr(self._gpu.get_device_properties(self.device_index), "has_fp64", True))
+        except Exception:
+            # Unknown is not unsupported: let the first kernel decide.
+            return True
+
+    def matching_device_indices(self) -> list[int]:
+        """Visible GPUs of the same model as this one, itself included."""
+        if self._gpu is None:
+            return [self.device_index]
+        return [
+            index
+            for index in range(int(self._gpu.device_count()))
+            if self._gpu.get_device_name(index) == self.device_label
+        ]
 
     def _torch_dtype(self, dtype: str | None) -> Any:
         if dtype is None:
@@ -343,13 +405,14 @@ class TorchBackend(ArrayBackend):
         resolved_dtype = self._torch_dtype(dtype)
         if self.torch.is_tensor(value):
             return value.to(device=self.device, dtype=resolved_dtype)
+        if isinstance(value, np.ndarray):
+            # Narrow on the host, so a float32 run never sends float64 over the bus.
+            host = value.astype(np.float64 if resolved_dtype == self.torch.float64 else np.float32)
+            return self.torch.from_numpy(host).to(device=self.device, dtype=resolved_dtype)
         return self.torch.tensor(value, dtype=resolved_dtype, device=self.device)
 
     def full(self, shape: tuple[int, ...], value: float) -> Any:
         return self.torch.full(shape, value, dtype=self.dtype, device=self.device)
-
-    def zeros(self, shape: tuple[int, ...]) -> Any:
-        return self.torch.zeros(shape, dtype=self.dtype, device=self.device)
 
     def normal(self, *, mean: float, sigma: float, shape: tuple[int, ...], seed_offset: int) -> Any:
         generator = self.torch.Generator(device=self.device)
@@ -378,13 +441,10 @@ class TorchBackend(ArrayBackend):
         return self.torch.maximum(self.asarray(left), self.asarray(right))
 
     def minimum(self, left: Any, right: Any) -> Any:
-        scalar_bound = self._finite_scalar(right if not self.torch.is_tensor(right) else None)
-        if scalar_bound is not None:
-            return self.torch.clamp(left, max=scalar_bound)
-        scalar_bound = self._finite_scalar(left if not self.torch.is_tensor(left) else None)
-        if scalar_bound is not None:
-            return self.torch.clamp(right, max=scalar_bound)
-        return self.torch.minimum(self.asarray(left), self.asarray(right))
+        return self.torch.minimum(left, right)
+
+    def tile(self, value: Any, repeats: int) -> Any:
+        return value.repeat(repeats)
 
     @staticmethod
     def _finite_scalar(value: Any) -> float | None:
@@ -399,141 +459,150 @@ class TorchBackend(ArrayBackend):
     def sum(self, value: Any, axis: int | None = None) -> Any:
         return self.torch.sum(value) if axis is None else self.torch.sum(value, dim=axis)
 
-    def stack(self, values: list[Any], axis: int = 0) -> Any:
-        return self.torch.stack([self.asarray(value) for value in values], dim=axis)
+    def add_product(self, base: Any, left: Any, right: Any) -> Any:
+        return self.torch.addcmul(base, left, right)
+
+    def add_scaled(self, base: Any, value: Any, scale: float) -> Any:
+        return self.torch.add(base, value, alpha=scale)
+
+    def lerp(self, current: Any, target: Any, weight: float) -> Any:
+        return self.torch.lerp(current, target, weight)
+
+    def order_statistics(self, fields: Sequence[Any], ranks: Sequence[int]) -> Any:
+        index = self._rank_index(tuple(ranks))
+        if fields[0].dtype not in (self.torch.float32, self.torch.float64):
+            fields = [values.to(self.torch.float32) for values in fields]
+        if int(fields[0].numel()) >= SEPARATE_SORT_MIN_ELEMENTS:
+            return self.torch.stack([self.torch.sort(values).values.index_select(0, index) for values in fields])
+        return self.torch.sort(self.torch.stack(list(fields)), dim=1).values.index_select(1, index)
+
+    def _rank_index(self, ranks: tuple[int, ...]) -> Any:
+        # The same ranks are read every step; building the index each time would
+        # be a host-to-device copy per step.
+        if self._rank_cache is None or self._rank_cache[0] != ranks:
+            self._rank_cache = (ranks, self.torch.tensor(ranks, dtype=self.torch.int64, device=self.device))
+        return self._rank_cache[1]
+
+    def extrema(self, fields: Sequence[Any]) -> Any:
+        low, high = self.torch.aminmax(self.torch.stack(list(fields)), dim=1)
+        return self.torch.stack([low, high], dim=1)
+
+    def to_host(self, values: Sequence[Any]) -> list[np.ndarray]:
+        self.host_transfers += 1
+        flat = self.torch.cat([value.reshape(-1) for value in values]).detach().cpu()
+        host = flat.to(self.torch.float64).numpy()
+        arrays = []
+        start = 0
+        for value in values:
+            stop = start + int(value.numel())
+            arrays.append(host[start:stop].reshape(tuple(value.shape)))
+            start = stop
+        return arrays
 
     def roll(self, value: Any, *, shift: int, axis: int) -> Any:
         return self.torch.roll(value, shifts=shift, dims=axis)
 
-    def _quantile_tensor(self, value: Any, quantiles: tuple[float, float, float]) -> Any:
-        """Quantiles as a device tensor, without transferring anything to the host."""
-        flat = value.flatten()
-        if flat.dtype not in (self.torch.float32, self.torch.float64):
-            # torch.quantile and torch.sort interpolation accept only float or
-            # double; half precisions are advertised by the backend, so upcast
-            # rather than surfacing a dtype error from deep in the reduction.
-            flat = flat.to(self.torch.float32)
-        if int(flat.numel()) <= TORCH_QUANTILE_MAX_ELEMENTS:
-            q = self.torch.tensor(quantiles, dtype=flat.dtype, device=self.device)
-            return self.torch.quantile(flat, q)
-        # torch.quantile refuses larger inputs; sort and interpolate on device.
-        ordered = self.torch.sort(flat).values
-        count = int(ordered.numel())
-        picks = []
-        for quantile in quantiles:
-            position = quantile * max(count - 1, 0)
-            lower_index = int(math.floor(position))
-            upper_index = min(int(math.ceil(position)), max(count - 1, 0))
-            fraction = position - lower_index
-            lower = ordered[lower_index]
-            picks.append(lower if lower_index == upper_index else lower + (ordered[upper_index] - lower) * fraction)
-        return self.torch.stack(picks)
-
-    def percentiles(self, value: Any, quantiles: tuple[float, float, float]) -> list[float]:
-        return self.to_host_list(self._quantile_tensor(value, quantiles))
-
-    def percentiles_batch(self, values: list[Any], quantiles: tuple[float, float, float]) -> list[list[float]]:
-        if not values:
-            return []
-        # One host transfer for every series in the step, instead of one each.
-        stacked = self.torch.stack([self._quantile_tensor(value, quantiles) for value in values])
-        flat = self.to_host_list(stacked)
-        width = len(quantiles)
-        return [flat[index * width : (index + 1) * width] for index in range(len(values))]
-
-    def amax(self, value: Any) -> Any:
-        return self.torch.max(value)
-
     def amin(self, value: Any) -> Any:
         return self.torch.min(value)
 
-    def scalar(self, value: Any) -> float:
-        if self.torch.is_tensor(value):
-            return float(value.detach().cpu().item())
-        return float(value)
-
-    def to_host_list(self, value: Any) -> list[float]:
-        if self.torch.is_tensor(value):
-            raw = value.detach().cpu().flatten().tolist()
-        elif isinstance(value, list):
-            raw = value
-        else:
-            raw = [value]
-        return [float(item) for item in raw]
-
     def synchronize(self) -> None:
-        if self.device.type == "xpu":
-            self.torch.xpu.synchronize()
+        if self._gpu is not None:
+            self._gpu.synchronize(self.device_index)
 
     def memory_allocated_bytes(self) -> int | None:
-        if self.device.type == "xpu":
+        if self._gpu is not None:
             try:
-                return int(self.torch.xpu.memory_allocated())
+                return int(self._gpu.memory_allocated(self.device_index))
             except Exception:
                 return None
         return None
 
     def max_memory_allocated_bytes(self) -> int | None:
-        if self.device.type == "xpu":
+        if self._gpu is not None:
             try:
-                return int(self.torch.xpu.max_memory_allocated())
+                return int(self._gpu.max_memory_allocated(self.device_index))
             except Exception:
                 return None
         return None
 
     def reset_peak_memory_stats(self) -> None:
-        if self.device.type == "xpu":
+        if self._gpu is not None:
             try:
-                self.torch.xpu.reset_peak_memory_stats()
+                self._gpu.reset_peak_memory_stats(self.device_index)
             except Exception:
                 return None
         return None
 
     def device_total_memory_bytes(self) -> int | None:
-        if self.device.type == "xpu":
+        if self._gpu is not None:
             try:
-                return int(self.torch.xpu.get_device_properties(0).total_memory)
+                return int(self._gpu.get_device_properties(self.device_index).total_memory)
             except Exception:
                 return None
         return None
 
 
 def create_array_backend(
-    name: str, *, dtype: str = DEFAULT_DTYPE, seed: int = 42
-) -> ArrayBackend | PythonReferenceBackend:
+    name: str, *, dtype: str = DEFAULT_DTYPE, seed: int = 42, device_index: int = 0
+) -> ArrayBackend | PythonReferenceBackend | OpenCLDevice:
     if name == "python":
         return PythonReferenceBackend()
     if name == "numpy":
         return NumpyBackend(dtype_name=dtype, seed=seed)
     if name == "torch-cpu":
         return TorchBackend(device="cpu", dtype_name=dtype, seed=seed)
-    if name == "torch-xpu":
-        return TorchBackend(device="xpu", dtype_name=dtype, seed=seed)
+    if name == "opencl":
+        from thorium_reactor.opencl_device import OpenCLDevice
+
+        return OpenCLDevice(index=device_index, dtype=dtype)
+    if name in GPU_ARRAY_BACKENDS:
+        return TorchBackend(device=name.removeprefix("torch-"), dtype_name=dtype, seed=seed, device_index=device_index)
     raise BackendUnavailable(f"Unsupported array backend: {name}")
 
 
-#: Ensemble size below which GPU offload is not worth the device-init and
-#: per-step launch overhead. Measured on an Intel Arc Pro B70 against
-#: ``flagship_grid_stress``: 1.4x at 65,536 samples, 12.4x at 262,144, and
-#: 49.6x at 1,048,576 -- the fixed per-step cost is what the ensemble has to
-#: amortize, so small ensembles get an advisory in the selection reason.
-GPU_EFFICIENT_SAMPLE_FLOOR = 131_072
+#: Ensemble size from which ``auto`` offloads to the GPU. A step costs the GPU
+#: about half a millisecond of kernel launches however small the ensemble is.
+#: Integrating ``tmsr_lf1_core`` in float32 on an Intel Arc Pro B70 against NumPy
+#: on the same host: 0.2x at 512 samples, 0.9x at 4,096, 2.5x at 16,384, 11x at
+#: 65,536. Importing torch adds about two seconds to a one-off command.
+GPU_EFFICIENT_SAMPLE_FLOOR = 8_192
+#: Time steps from which ``auto`` gives even a small ensemble to the ``opencl``
+#: kernels. NumPy spends about 0.2 ms on every step however few samples there are.
+#: ``flagship_grid_msr`` on an RTX 5060 Ti against NumPy, start-up included: about
+#: even at 3,600 steps, and at 10,000 steps 1.2 s against 2.2 s with 64 samples and
+#: 3.8 s with 2,048.
+GPU_EFFICIENT_STEP_FLOOR = 10_000
+
+
+def find_gpu_backend(
+    *, dtype: str = DEFAULT_DTYPE, seed: int = 42, candidates: Sequence[str] = GPU_ARRAY_BACKENDS
+) -> tuple[str | None, str]:
+    """The first GPU backend that works here, or None and why each one does not."""
+    problems = []
+    for name in candidates:
+        try:
+            create_array_backend(name, dtype=dtype, seed=seed)
+            return name, ""
+        except Exception as exc:
+            problems.append(f"{name} unavailable ({exc})")
+    return None, "; ".join(problems)
 
 
 def resolve_runtime_backend(
     requested: str,
     *,
     samples: int,
+    steps: int = 0,
     dtype: str = DEFAULT_DTYPE,
     seed: int = 42,
 ) -> BackendSelection:
     """Pick a backend, and say honestly why.
 
-    ``samples`` shapes the recorded reason: the vectorized integrator pays a
-    fixed per-step launch and synchronization cost, so an ensemble below
-    :data:`GPU_EFFICIENT_SAMPLE_FLOOR` gets little from the GPU and the
-    selection says so. It is still honoured -- the GPU is never slower here,
-    just under-used -- but the bundle records that the run was in that regime.
+    ``auto`` takes the GPU for ensembles of at least
+    :data:`GPU_EFFICIENT_SAMPLE_FLOOR` samples, and the kernels that need no
+    launch per step also for runs of at least :data:`GPU_EFFICIENT_STEP_FLOOR`
+    ``steps``. Below both NumPy is the faster device. An explicit request is
+    always honoured.
     """
     requested = requested.strip().lower()
     if requested not in (*SUPPORTED_ARRAY_BACKENDS, "auto"):
@@ -554,30 +623,34 @@ def resolve_runtime_backend(
             dtype=selected_dtype,
         )
 
-    undersized = (
-        f" Note: {samples:,} samples is below the {GPU_EFFICIENT_SAMPLE_FLOOR:,}-sample floor where GPU offload"
-        " amortizes its per-step launch overhead, so the device is under-used at this ensemble size."
-        if samples < GPU_EFFICIENT_SAMPLE_FLOOR
-        else ""
-    )
-
-    try:
-        create_array_backend("torch-xpu", dtype=dtype, seed=seed)
-        return BackendSelection(
-            requested=requested,
-            selected="torch-xpu",
-            reason=f"auto mode prefers torch-xpu when available.{undersized}".strip(),
-            dtype=dtype,
+    candidates: Sequence[str] = ()
+    if samples >= GPU_EFFICIENT_SAMPLE_FLOOR:
+        reached = f"{samples:,} samples reaches the {GPU_EFFICIENT_SAMPLE_FLOOR:,}-sample floor"
+        candidates = ENSEMBLE_GPU_BACKENDS
+    elif steps >= GPU_EFFICIENT_STEP_FLOOR:
+        reached = f"{steps:,} steps reaches the {GPU_EFFICIENT_STEP_FLOOR:,}-step floor"
+        candidates = tuple(name for name in ENSEMBLE_GPU_BACKENDS if name not in GPU_ARRAY_BACKENDS)
+    else:
+        gpu_reason = (
+            f"{samples:,} samples is below the {GPU_EFFICIENT_SAMPLE_FLOOR:,}-sample floor "
+            "from which the GPU is the faster device"
         )
-    except Exception as exc:
-        gpu_error: Exception = exc
+    if candidates:
+        selected, gpu_reason = find_gpu_backend(dtype=dtype, seed=seed, candidates=candidates)
+        if selected is not None:
+            return BackendSelection(
+                requested=requested,
+                selected=selected,
+                reason=f"{reached} from which auto uses an available GPU",
+                dtype=dtype,
+            )
 
     try:
         create_array_backend("numpy", dtype=dtype, seed=seed)
         return BackendSelection(
             requested=requested,
             selected="numpy",
-            reason=f"torch-xpu unavailable ({gpu_error}); numpy CPU vector backend is available",
+            reason=f"{gpu_reason}; numpy CPU vector backend is available",
             dtype=dtype,
         )
     except Exception as exc:
@@ -587,18 +660,108 @@ def resolve_runtime_backend(
         requested=requested,
         selected="python",
         reason=(
-            f"falling back to pure Python reference backend: torch-xpu unavailable ({gpu_error}); "
+            f"falling back to pure Python reference backend: {gpu_reason}; "
             f"numpy unavailable ({numpy_error}). This is far slower and runs in float64."
         ),
         dtype=REFERENCE_DTYPE,
     )
 
 
+#: Smallest share of an ensemble worth giving a device of its own. Below this a
+#: step is dominated by launching kernels, which a second device only repeats.
+#: Two Arc Pro B70s against one on ``tmsr_lf1_core``, integration only: 0.6x at
+#: 65,536 samples, 1.1x (float32) and 1.9x (float64) at 262,144, and 1.7x and
+#: 2.0x at a million.
+MULTI_DEVICE_SAMPLE_FLOOR = 131_072
+#: The same for the ``opencl`` kernels. Cards that share a sweep have to agree on the
+#: percentiles of every recorded step. For the 3,601 of ``flagship_grid_stress`` that
+#: takes 0.1 s in float32 and 0.3 s in float64, measured with two contexts on one B70,
+#: where a million samples take 1.0 s and 3.9 s on one card.
+MULTI_DEVICE_KERNEL_FLOOR = 524_288
+#: Trajectory-steps per card that are worth a second one with fewer samples than that:
+#: 0.4 to 1.4 s of integration on a B70 in float32, and 0.8 to 2.7 s in float64, for
+#: which it needs about 15 times as long.
+MULTI_DEVICE_KERNEL_WORK = {"float32": 1 << 34, "float64": 1 << 31}
+
+
+def select_ensemble_devices(
+    primary: Any,
+    *,
+    samples: int,
+    trajectory_steps: int = 0,
+    devices: int | str = "auto",
+    dtype: str = DEFAULT_DTYPE,
+    seed: int = 42,
+) -> list[Any]:
+    """Backends that will share an ensemble, ``primary`` first.
+
+    ``"auto"`` uses every visible GPU of the same model as the primary, as long
+    as each gets at least :data:`MULTI_DEVICE_SAMPLE_FLOOR` samples. With OpenCL that
+    is :data:`MULTI_DEVICE_KERNEL_FLOOR` samples or :data:`MULTI_DEVICE_KERNEL_WORK` of
+    the run's ``trajectory_steps``. An integrated GPU next to a discrete one would only
+    hold it back. A number asks
+    for exactly that many. Which devices are visible is the operator's choice,
+    through ``ZE_AFFINITY_MASK`` on Intel or ``CUDA_VISIBLE_DEVICES`` on NVIDIA.
+    """
+    requested = _parse_device_request(devices)
+    visible = [primary.device_index]
+    if hasattr(primary, "matching_device_indices"):
+        visible = primary.matching_device_indices()
+    if requested is None:
+        if primary.name == "opencl":
+            worthwhile = max(samples // MULTI_DEVICE_KERNEL_FLOOR, trajectory_steps // MULTI_DEVICE_KERNEL_WORK[dtype])
+        else:
+            worthwhile = samples // MULTI_DEVICE_SAMPLE_FLOOR
+        count = max(min(len(visible), worthwhile, samples), 1)
+    elif requested > len(visible):
+        raise BackendUnavailable(
+            f"{requested} devices requested, but {primary.name} has {len(visible)} matching {primary.device_label!r}."
+        )
+    else:
+        count = min(requested, samples)
+    others = [index for index in visible if index != primary.device_index][: count - 1]
+    return [primary, *(create_array_backend(primary.name, dtype=dtype, seed=seed, device_index=i) for i in others)]
+
+
+def backend_for_device_request(
+    backend_name: str,
+    devices: int | str,
+    *,
+    dtype: str,
+    seed: int = 42,
+    candidates: Sequence[str] = GPU_ARRAY_BACKENDS,
+) -> str:
+    """The backend to ask for, given how many devices were asked for.
+
+    Asking for several devices is asking for GPUs, whatever the problem size.
+    """
+    if (_parse_device_request(devices) or 1) < 2 or backend_name in candidates:
+        return backend_name
+    if backend_name != "auto":
+        raise BackendUnavailable(f"{devices} devices requested, but {backend_name} runs on the CPU only.")
+    found, problems = find_gpu_backend(dtype=dtype, seed=seed, candidates=candidates)
+    if found is None:
+        raise BackendUnavailable(f"{devices} devices requested, but no GPU can be used: {problems}")
+    return found
+
+
+def _parse_device_request(devices: int | str) -> int | None:
+    if isinstance(devices, str) and devices.strip().lower() == "auto":
+        return None
+    try:
+        count = int(devices)
+    except (TypeError, ValueError):
+        count = 0
+    if count < 1:
+        raise BackendUnavailable(f"Invalid device count {devices!r}. Use 'auto' or a positive integer.")
+    return count
+
+
 def backend_report_for_selection(
     selection: BackendSelection,
     *,
     seed: int = 42,
-    backend: ArrayBackend | PythonReferenceBackend | None = None,
+    backend: ArrayBackend | PythonReferenceBackend | OpenCLDevice | None = None,
 ) -> dict[str, Any]:
     """Describe the backend that will actually run.
 
@@ -629,15 +792,20 @@ def backend_report_for_selection(
 
 
 def estimate_state_bytes(*, samples: int, dtype: str, groups: int, loop_segments: int) -> int:
-    """Approximate device bytes the vectorized integrator holds live.
+    """Peak device bytes of the vectorized integrator.
 
-    Roughly 30 per-sample state/temporary arrays, plus the precursor core
-    inventory (groups) and segment inventory (groups x segments), plus the 11
-    perturbation arrays that live for the whole run.
+    Counted in values per sample. The state exists twice while a step is taken.
+    A third set of segment arrays is alive while the loop is solved. The
+    remaining 60 are the sampled perturbations, the per-sample worths and
+    scalar-field coefficients, and the sort buffers. Peaks measured on an Arc Pro
+    B70 with six groups, in values per sample: 174 with three loop segments (197
+    estimated) and 208 with four (228 estimated).
     """
     width = {"float16": 2, "bfloat16": 2, "float32": 4, "float64": 8}[validate_dtype(dtype)]
-    per_sample_slots = 30 + 11 + groups + groups * loop_segments
-    return int(samples) * per_sample_slots * width
+    precursors = groups * loop_segments
+    state = 10 + groups + precursors
+    interval_coefficients = 2 * precursors + 2 * groups + loop_segments
+    return int(samples) * (2 * state + precursors + interval_coefficients + 60) * width
 
 
 def check_memory_budget(

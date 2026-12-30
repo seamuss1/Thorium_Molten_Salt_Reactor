@@ -347,6 +347,54 @@ transient:
       events:
         - time_s: 20.0
           heat_sink_fraction: 0.7
+    # The library below is described, with its sources, in docs/transient-scenarios.md.
+    - name: unprotected_loss_of_flow
+      basis: >-
+        Assumption: pump coastdown with a 5 s constant to 20% flow. No published transient of a matching pool reactor was
+        found.
+      duration_s: 1800.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, coastdown_time_constant_s: 5.0, flow_fraction: 0.2 }
+    - name: unprotected_loss_of_heat_sink
+      basis: >-
+        Source: exponential loss with a 1 s constant, an MSFR assumption of Fiorina et al. Assumption: it holds for a pool.
+      duration_s: 1800.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, exponential_time_constant_s: 1.0, heat_sink_fraction: 0.0 }
+    - name: fuel_addition
+      basis: >-
+        Source: one MSRE U-233 capsule adds 0.12% dk/k (ORNL-TM-2111). Assumption: it mixes in with a 30 s constant.
+      duration_s: 900.0
+      time_step_s: 0.1
+      events:
+        - { time_s: 10.0, exponential_time_constant_s: 30.0, reactivity_step_pcm: 120.0 }
+    - name: overcooling
+      basis: >-
+        Assumption: sink 50 C colder in 30 s, between the 20 K and 100 K used for the other two cases.
+      duration_s: 1000.0
+      time_step_s: 0.1
+      events:
+        - { time_s: 10.0, ramp_s: 30.0, sink_temp_offset_c: -50.0 }
+    - name: station_blackout
+      basis: >-
+        Source: both salt pumps and the radiator fan trip at once in an MSRE study (Energies 18, 2179). Assumption: the
+        heat sink goes with them, in the shapes of the two loss scenarios above.
+      duration_s: 3600.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, coastdown_time_constant_s: 5.0, flow_fraction: 0.2 }
+        - { time_s: 10.0, exponential_time_constant_s: 1.0, heat_sink_fraction: 0.0 }
+    - name: loss_of_xenon_removal
+      basis: >-
+        Assumption: imposed reactivity, because the xenon state of this model cannot show a loss of removal. Size from
+        MSR-FUJI (0.6% unstripped, 0.06% stripped), rate from Xe-135 decay alone (552 min half-life).
+      duration_s: 144000.0
+      time_step_s: 1.0
+      events:
+        - { time_s: 3600.0, gas_stripping_efficiency: 0.0 }
+        - { time_s: 3600.0, exponential_time_constant_s: 47782.0, reactivity_step_pcm: -540.0 }
 depletion:
   chain: thorium_u233_cleanup_proxy
   cleanup_scenario: baseline_online_cleanup

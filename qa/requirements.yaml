@@ -168,6 +168,34 @@ requirements:
       - Reports expose source evidence and validation gaps without promoting surrogate results.
     status: implemented
 
+  - id: REQ-COUPLED-CAVITY
+    title: Coupled flow and neutron solver against published results
+    category: validation
+    statement: The spatially resolved solver shall reproduce exact solutions and the published CNRS molten salt fast reactor benchmark within stated bands.
+    implementation_area:
+      - src/thorium_reactor/cavity/neutrons.py
+      - src/thorium_reactor/cavity/flow.py
+      - src/thorium_reactor/cavity/multigrid.py
+      - src/thorium_reactor/cavity/slabs.py
+      - src/thorium_reactor/kernels/cavity_flow.cl
+      - src/thorium_reactor/kernels/cavity_multigrid.cl
+      - configs/cavity/msfr_groups.yaml
+    verification_tests:
+      - tests/test_cavity.py::test_the_multiplication_factor_is_that_of_the_same_equations_solved_densely
+      - tests/test_cavity.py::test_the_power_follows_a_step_of_reactivity_as_the_exact_solution_does
+      - tests/test_cavity.py::test_several_slabs_give_the_result_of_one
+      - tests/test_cavity_terms.py::test_the_flux_answers_a_density_that_varies
+      - tests/test_cavity_terms.py::test_no_axis_is_special_without_a_lid_and_weight
+      - tests/test_cavity_terms.py::test_eddies_take_as_much_energy_as_their_stress_does
+      - tests/test_cavity_terms.py::test_exchanging_planes_while_the_rest_is_computed_changes_no_bit
+      - tests/test_cavity_benchmark.py::test_the_coupled_steady_states_have_the_published_reactivity
+      - tests/test_cavity_benchmark.py::test_the_power_answers_an_oscillating_heat_sink_as_published
+    validation_evidence:
+      - docs/coupled-cavity.md
+    acceptance_criteria:
+      - Reactivity changes and frequency response lie within the published spread between codes.
+    status: implemented
+
   - id: REQ-RESULT-BUNDLE-PROVENANCE
     title: Reproducible result bundle provenance
     category: workflow

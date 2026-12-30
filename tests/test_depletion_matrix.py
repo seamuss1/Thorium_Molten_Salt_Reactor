@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +12,7 @@ import pytest
 from thorium_reactor.config import load_case_config
 from thorium_reactor.depletion import (
     DepletionChain,
+    DepletionMatrixResult,
     DepletionNuclide,
     DepletionReaction,
     build_depletion_matrix,
@@ -17,7 +20,64 @@ from thorium_reactor.depletion import (
     run_depletion_case,
     step_depletion,
 )
+from thorium_reactor.depletion import matrix as matrix_module
 from thorium_reactor.paths import create_result_bundle
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+STEP_BACKENDS = (matrix_module.DENSE_PROPAGATOR_BACKEND, matrix_module.SPARSE_ACTION_BACKEND)
+
+
+def _force_backend(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    monkeypatch.setattr(matrix_module, "_select_backend", lambda size, rate_norm: backend)
+
+
+def _count_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    calls = dict.fromkeys(STEP_BACKENDS, 0)
+
+    def counted(backend, function):
+        def wrapper(*args):
+            calls[backend] += 1
+            return function(*args)
+
+        return wrapper
+
+    for backend, name in zip(STEP_BACKENDS, ("scipy_dense_expm", "scipy_expm_multiply"), strict=True):
+        monkeypatch.setattr(matrix_module, name, counted(backend, getattr(matrix_module, name)))
+    return calls
+
+
+def _flagship_chain_matrix(zone_count: int) -> DepletionMatrixResult:
+    chain = load_depletion_chain(REPO_ROOT / "resources" / "depletion" / "flagship_thorium_chain.yaml")
+    zones = [f"zone_{index}" for index in range(zone_count)]
+    return build_depletion_matrix(
+        chain,
+        zone_names=zones,
+        feed_atoms_per_s={"zone_0": {"Th232": 2.0e13}},
+        zone_transfers_per_s=[
+            {"from": zone, "to": zones[(index + 1) % zone_count], "rate_per_s": 0.01 * (1 + index % 3)}
+            for index, zone in enumerate(zones)
+        ],
+    )
+
+
+def _bateman_inventory(rates: list[float], start_atoms: float, feed_atoms_per_s: float, time_s: float) -> list[float]:
+    """Evaluate the closed-form solution of a linear chain fed at its head; the alternating sums need many digits."""
+    with localcontext() as context:
+        context.prec = 120
+        exact = [Decimal(rate) for rate in rates]
+        time = Decimal(time_s)
+        inventory = []
+        for last in range(len(exact)):
+            production = math.prod(exact[:last], start=Decimal(1))
+            total = Decimal(0)
+            for index, rate in enumerate(exact[: last + 1]):
+                others = [other - rate for position, other in enumerate(exact[: last + 1]) if position != index]
+                survival = (-rate * time).exp()
+                fed = (1 - survival) / rate if rate else time
+                weight = Decimal(start_atoms) * survival + Decimal(feed_atoms_per_s) * fed
+                total += weight / math.prod(others, start=Decimal(1))
+            inventory.append(float(production * total))
+        return inventory
 
 
 def test_one_nuclide_decay_matches_analytic_solution() -> None:
@@ -242,3 +302,232 @@ nuclides:
     assert depletion["atom_balance_residual"] is None
     assert depletion["atom_balance_basis"] == "not_applicable_open_system"
     assert depletion["atom_balance_status"] == "open_system_sources_or_sinks_present"
+
+
+# SciPy exponentiates triangular operators with separate code, so parents-first and daughters-first orders need their
+# own coverage next to the mixed order of real cases.
+@pytest.mark.parametrize(
+    "order", [(0, 1, 2, 3, 4, 5, 6), (6, 5, 4, 3, 2, 1, 0), (3, 0, 6, 2, 5, 1, 4)], ids=["lower", "upper", "mixed"]
+)
+@pytest.mark.parametrize("backend", STEP_BACKENDS)
+def test_stiff_fed_chain_matches_analytic_bateman_solution(monkeypatch, backend, order) -> None:
+    half_lives = [1.0e9, 1.0e2, 3.0e6, 3.0e2, 2.0e4, 1.0e3, None]
+    chain = DepletionChain(
+        name="stiff_bateman",
+        source="test",
+        source_format="memory",
+        nuclides=tuple(
+            DepletionNuclide(
+                name=f"N{index}",
+                half_life_s=half_lives[index],
+                decay_modes=(DepletionReaction("decay", target=f"N{index + 1}"),) if half_lives[index] else (),
+            )
+            for index in order
+        ),
+    )
+    time_s = 259200.0
+    # Exponentiating the operator without scaling this feed column gives errors of order one.
+    feed_atoms_per_s = 2.0e18
+    matrix = build_depletion_matrix(chain, feed_atoms_per_s={"N0": feed_atoms_per_s})
+    start = np.zeros(len(order))
+    start[order.index(0)] = 1.0e24
+    rates = [math.log(2.0) / half_life if half_life else 0.0 for half_life in half_lives]
+    expected = np.array(_bateman_inventory(rates, 1.0e24, feed_atoms_per_s, time_s))[list(order)]
+    _force_backend(monkeypatch, backend)
+
+    final = step_depletion(matrix, start, time_s)
+
+    assert expected.max() / expected.min() > 1.0e7
+    np.testing.assert_allclose(final, expected, rtol=1.0e-10, atol=0.0)
+
+
+@pytest.mark.parametrize("time_s", [60.0, 3600.0, 86400.0])
+def test_fed_long_lived_nuclide_listed_last_accumulates_at_the_feed_rate(time_s) -> None:
+    chain = DepletionChain(
+        name="daughters_first",
+        source="test",
+        source_format="memory",
+        nuclides=(
+            DepletionNuclide(name="O16"),
+            DepletionNuclide(name="N16", half_life_s=7.13, decay_modes=(DepletionReaction("beta-", target="O16"),)),
+            DepletionNuclide(name="U238", half_life_s=1.40996e17),
+        ),
+    )
+    matrix = build_depletion_matrix(chain, feed_atoms_per_s={"U238": 2.0e13})
+
+    final = step_depletion(matrix, np.array([0.0, 1.0e15, 0.0]), time_s)
+
+    remaining = 1.0e15 * math.exp(-math.log(2.0) / 7.13 * time_s)
+    decay_constant = math.log(2.0) / 1.40996e17
+    fed = 2.0e13 * -math.expm1(-decay_constant * time_s) / decay_constant
+    np.testing.assert_allclose(final, [1.0e15 - remaining, remaining, fed], rtol=1.0e-10, atol=0.0)
+
+
+@pytest.mark.parametrize("time_s", [1200.0, 3600.0, 86400.0])
+def test_adjacent_long_lived_nuclides_keep_their_accuracy_beside_a_stiff_pair(time_s) -> None:
+    year_s = 365.25 * 86400.0
+    pairs = {("U236", "Th232"): (2.342e7 * year_s, 1.405e10 * year_s), ("Br88", "Kr88"): (16.3, 10224.0)}
+    start_atoms = {"U236": 1.0e24, "Br88": 1.0e18}
+    nuclides = []
+    expected: list[float] = []
+    for (parent, daughter), half_lives in pairs.items():
+        decay = (DepletionReaction("decay", target=daughter),)
+        nuclides.append(DepletionNuclide(name=parent, half_life_s=half_lives[0], decay_modes=decay))
+        nuclides.append(DepletionNuclide(name=daughter, half_life_s=half_lives[1]))
+        rates = [math.log(2.0) / half_life for half_life in half_lives]
+        expected.extend(_bateman_inventory(rates, start_atoms[parent], 0.0, time_s))
+    chain = DepletionChain(name="parents_first", source="test", source_format="memory", nuclides=tuple(nuclides))
+    matrix = build_depletion_matrix(chain)
+
+    final = step_depletion(matrix, np.array([start_atoms.get(name, 0.0) for name in chain.nuclide_names]), time_s)
+
+    np.testing.assert_allclose(final, expected, rtol=1.0e-12, atol=0.0)
+
+
+def test_slow_removal_survives_fast_zone_exchange() -> None:
+    chain = DepletionChain(
+        name="exchange", source="test", source_format="memory", nuclides=(DepletionNuclide(name="Th232"),)
+    )
+    # Powers of two keep the diagonal, the sum of both rates, free of rounding, while its product with this time step
+    # does round. That rounding, or squaring without a correction, costs about eight digits here.
+    removal_per_s, exchange_per_s = 2.0**-20, 2.0**10
+    time_s = 1.0e6 / 3.0
+    matrix = build_depletion_matrix(
+        chain,
+        zone_names=("core", "loop"),
+        removal_rates_per_s={"Th232": removal_per_s},
+        zone_transfers_per_s=[
+            {"from": "core", "to": "loop", "rate_per_s": exchange_per_s},
+            {"from": "loop", "to": "core", "rate_per_s": exchange_per_s},
+        ],
+    )
+
+    final = step_depletion(matrix, np.array([1.0e24, 0.0]), time_s)
+
+    np.testing.assert_allclose(final, np.full(2, 0.5e24 * math.exp(-removal_per_s * time_s)), rtol=1.0e-12, atol=0.0)
+
+
+def test_atom_multiplying_cycle_matches_closed_form_growth() -> None:
+    rate = 0.01
+    chain = DepletionChain(
+        name="gain_cycle",
+        source="test",
+        source_format="memory",
+        nuclides=(
+            DepletionNuclide(
+                name="A",
+                reactions=(DepletionReaction("gain", target="B", branching_ratio=3.0, default_rate_per_s=rate),),
+            ),
+            DepletionNuclide(name="B", reactions=(DepletionReaction("return", target="A", default_rate_per_s=rate),)),
+        ),
+    )
+    matrix = build_depletion_matrix(chain)
+
+    final = step_depletion(matrix, np.array([1.0e10, 0.0]), 40.0 / rate)
+
+    growth = 40.0 * math.sqrt(3.0)
+    expected = [math.cosh(growth), math.sqrt(3.0) * math.sinh(growth)]
+    np.testing.assert_allclose(final, 1.0e10 * math.exp(-40.0) * np.array(expected), rtol=1.0e-12, atol=0.0)
+
+
+def test_dense_and_sparse_routes_agree_on_mid_size_system(monkeypatch) -> None:
+    matrix = _flagship_chain_matrix(10)
+    start = np.tile(np.geomspace(1.0e12, 1.0e24, 30), 10)
+    results = {}
+    for backend in STEP_BACKENDS:
+        _force_backend(monkeypatch, backend)
+        results[backend] = step_depletion(matrix, start, 2.0e4)
+        assert matrix.backend == backend
+
+    assert matrix.size == 300
+    np.testing.assert_allclose(*results.values(), rtol=1.0e-10, atol=0.0)
+
+
+def test_equal_steps_reuse_one_propagator_and_cache_stays_bounded(monkeypatch) -> None:
+    calls = _count_calls(monkeypatch)
+    dense = matrix_module.DENSE_PROPAGATOR_BACKEND
+    matrix = _flagship_chain_matrix(3)
+    inventory = np.full(matrix.size, 1.0e20)
+    for _ in range(24):
+        inventory = step_depletion(matrix, inventory, 3600.0)
+    assert calls[dense] == 1
+
+    step_depletion(matrix, inventory, 1800.0)
+    step_depletion(matrix, inventory, 3600.0)
+    assert calls[dense] == 2
+
+    other = _flagship_chain_matrix(3)
+    step_depletion(other, inventory, 3600.0)
+    assert calls[dense] == 3
+
+    for index in range(3 * matrix_module.PROPAGATOR_CACHE_LIMIT):
+        step_depletion(matrix, inventory, 100.0 + index)
+    assert len(matrix._propagators) == matrix_module.PROPAGATOR_CACHE_LIMIT
+
+
+@pytest.mark.parametrize("backend", STEP_BACKENDS)
+def test_replaced_matrix_or_feed_never_reuses_a_stale_operator(monkeypatch, backend) -> None:
+    _force_backend(monkeypatch, backend)
+    chain = DepletionChain(
+        name="feed_removal",
+        source="test",
+        source_format="memory",
+        nuclides=(DepletionNuclide(name="Xe135"),),
+    )
+    slow, fast = (
+        build_depletion_matrix(chain, removal_rates_per_s={"Xe135": rate}, feed_atoms_per_s={"Xe135": 10.0})
+        for rate in (0.1, 0.2)
+    )
+    start = np.array([50.0])
+
+    def expected(rate: float, feed: float) -> float:
+        return feed / rate + (50.0 - feed / rate) * math.exp(-rate * 5.0)
+
+    assert step_depletion(slow, start, 5.0)[0] == pytest.approx(expected(0.1, 10.0), rel=1e-10)
+    replaced = dataclasses.replace(slow, matrix=fast.matrix)
+    assert step_depletion(replaced, start, 5.0)[0] == pytest.approx(expected(0.2, 10.0), rel=1e-10)
+    slow.matrix = fast.matrix
+    assert step_depletion(slow, start, 5.0)[0] == pytest.approx(expected(0.2, 10.0), rel=1e-10)
+    slow.feed_vector = np.array([30.0])
+    assert step_depletion(slow, start, 5.0)[0] == pytest.approx(expected(0.2, 30.0), rel=1e-10)
+    slow.feed_vector[0] = 40.0
+    assert step_depletion(slow, start, 5.0)[0] == pytest.approx(expected(0.2, 40.0), rel=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("zone_count", "dt_s", "backend"),
+    [
+        (1, 1.0, matrix_module.DENSE_PROPAGATOR_BACKEND),
+        (3, 2.0e4, matrix_module.DENSE_PROPAGATOR_BACKEND),
+        (10, 1.0, matrix_module.SPARSE_ACTION_BACKEND),
+        (10, 2.0e4, matrix_module.DENSE_PROPAGATOR_BACKEND),
+    ],
+)
+def test_backend_label_names_the_method_that_ran(monkeypatch, zone_count, dt_s, backend) -> None:
+    calls = _count_calls(monkeypatch)
+    matrix = _flagship_chain_matrix(zone_count)
+
+    step_depletion(matrix, np.full(matrix.size, 1.0e20), dt_s)
+
+    assert matrix.backend == backend
+    assert calls == {name: int(name == backend) for name in STEP_BACKENDS}
+
+
+@pytest.mark.parametrize(
+    ("time_step_s", "backend"),
+    [(864.0, matrix_module.DENSE_PROPAGATOR_BACKEND), (0.0, matrix_module.ZERO_STEP_BACKEND)],
+)
+def test_depletion_artifacts_record_the_method_that_ran(tmp_path, time_step_s, backend) -> None:
+    config = load_case_config(REPO_ROOT / "configs" / "cases" / "immersed_pool_reference" / "case.yaml")
+    config.data["depletion_solver"] = {
+        "chain_path": "resources/depletion/tiny_thorium_chain.yaml",
+        "steps": 2,
+        "time_step_s": time_step_s,
+    }
+    bundle = create_result_bundle(tmp_path, config.name, "depletion-backend-test")
+
+    depletion = run_depletion_case(config, bundle, {"metrics": {}})
+
+    assert depletion["backend"] == backend
+    with np.load(bundle.root / "depletion_matrix.npz") as artifact:
+        assert artifact["backend"].tolist() == [backend]

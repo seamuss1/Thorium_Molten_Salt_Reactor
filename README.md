@@ -109,7 +109,7 @@ results/<case>/<run_id>/
   geometry/exports/
 ```
 
-Most commands are additive. `run` creates the core summary; `validate` adds acceptance checks; `report` generates Markdown and plots; `render` adds geometry exports; `transport` adds native R-Z finite-volume scalar transport artifacts; `deplete` adds the native sparse depletion matrix; `transient`, `transient-sweep`, `economics`, and external integration commands append their own domain artifacts. The bundle is meant to be inspectable by Git-unaware tools, the CLI, and the browser app.
+Most commands are additive. `run` creates the core summary; `validate` adds acceptance checks; `report` generates Markdown and plots; `render` adds geometry exports; `transport` adds native R-Z finite-volume scalar transport artifacts; `deplete` adds the native sparse depletion matrix; `transient`, `transient-sweep`, `sensitivity`, `scenario-map`, `economics`, and external integration commands append their own domain artifacts. The bundle is meant to be inspectable by Git-unaware tools, the CLI, and the browser app.
 
 See [results/README.md](results/README.md) for the full file-by-file contract.
 
@@ -134,7 +134,7 @@ reactor render tmsr_lf1_core
 reactor report example_pin
 ```
 
-The native transport and depletion commands use NumPy plus SciPy sparse matrix routines; SciPy is a required dependency. OpenMC-backed runs remain a separate solver path. Dry-run workflows are the default Windows path for geometry, reporting, reduced-order flow, and browser-launched runs. Solver-backed OpenMC benchmarks should be run only through the documented OpenMC-capable runtime path.
+The native transport and depletion commands use NumPy plus SciPy matrix routines; SciPy is a required dependency. `transient-sweep`, `sensitivity`, `scenario-map` and `transport` run on one or more Intel or NVIDIA GPUs through OpenCL (`pip install -e ".[gpu]"`); see [GPU acceleration](docs/gpu-acceleration.md). `reactor cavity loss_of_flow_and_heat_sink` solves flow, precursors and neutrons together in every cell of a 3D box of salt, only on GPUs; see [Coupled cavity solver](docs/coupled-cavity.md). OpenMC-backed runs remain a separate solver path. Dry-run workflows are the default Windows path for geometry, reporting, reduced-order flow, and browser-launched runs. Solver-backed OpenMC benchmarks should be run only through the documented OpenMC-capable runtime path.
 
 ## Validation Posture
 
@@ -170,6 +170,8 @@ The README was reviewed against the local repository state on 2026-05-19. The ma
 Key science references and design reasoning are in:
 
 - [docs/current-model-equations.md](docs/current-model-equations.md)
+- [docs/gpu-acceleration.md](docs/gpu-acceleration.md)
+- [docs/coupled-cavity.md](docs/coupled-cavity.md)
 - [docs/thermal-hydraulics-modeling-strategy.md](docs/thermal-hydraulics-modeling-strategy.md)
 - [docs/recent-msr-simulation-literature.md](docs/recent-msr-simulation-literature.md)
 - [docs/msre-first-criticality-validation-plan.md](docs/msre-first-criticality-validation-plan.md)

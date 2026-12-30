@@ -17,6 +17,7 @@ from thorium_reactor.depletion import (
     load_depletion_chain,
     step_depletion,
 )
+from thorium_reactor.ensemble_kernel import steady_precursors, sum_inventories
 from thorium_reactor.flow.reduced_order import build_reduced_order_flow_summary
 from thorium_reactor.geometry.molten_salt_reactor import build_msr_flow_summary
 from thorium_reactor.physics_core import (
@@ -35,10 +36,7 @@ from thorium_reactor.precursors import (
     step_precursor_state,
     summarize_precursor_state,
 )
-from thorium_reactor.transient_sweep import (
-    _annotate_vectorized_precursor_baseline,
-    _initialize_precursors_vectorized,
-)
+from thorium_reactor.transient_sweep import _annotate_precursor_baseline
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -242,23 +240,20 @@ def test_vectorized_precursor_baseline_matches_scalar_cleanup_fractions(backend_
     ]
     baseline = {"core_residence_time_s": 1.0, "loop_residence_time_s": 2.0}
     cleanup = [0.2, 1.0]
-    core, loop, _ = _initialize_precursors_vectorized(
+    core, loop = steady_precursors(
         backend,
-        samples=2,
+        baseline=baseline,
         groups=groups,
         loop_segments=segments,
         flow_fraction=backend.asarray([1.0, 1.0]),
         cleanup_rate_s=backend.asarray(cleanup),
-        baseline=baseline,
     )
-    _annotate_vectorized_precursor_baseline(
+    _annotate_precursor_baseline(
         baseline,
-        backend=backend,
         groups=groups,
         loop_segments=segments,
-        core_inventory=core,
-        segment_inventory=loop,
-        decay_vector=backend.asarray([0.01]),
+        inventory=sum_inventories(backend, core, loop),
+        samples=2,
     )
     scalar = [
         summarize_precursor_state(
