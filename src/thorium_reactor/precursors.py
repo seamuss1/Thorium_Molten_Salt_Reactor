@@ -334,13 +334,23 @@ def precursor_loop_segment_summary(
     return summary
 
 
+class _NormalizedSegments(list[dict[str, float | str]]):
+    """Loop segments that :func:`normalize_loop_segments` has already checked.
+
+    A transient passes them through that function several times per group and
+    step, which used to take half of its run time.
+    """
+
+
 def normalize_loop_segments(loop_segments: Any | None) -> list[dict[str, float | str]]:
+    if isinstance(loop_segments, _NormalizedSegments):
+        return loop_segments
     if not isinstance(loop_segments, list) or not loop_segments:
-        return [{"id": "external_loop", "residence_fraction": 1.0, "cleanup_weight": 1.0}]
+        return _NormalizedSegments([{"id": "external_loop", "residence_fraction": 1.0, "cleanup_weight": 1.0}])
 
     raw_segments = [segment for segment in loop_segments if isinstance(segment, dict)]
     if not raw_segments:
-        return [{"id": "external_loop", "residence_fraction": 1.0, "cleanup_weight": 1.0}]
+        return _NormalizedSegments([{"id": "external_loop", "residence_fraction": 1.0, "cleanup_weight": 1.0}])
 
     residence_values = []
     for segment in raw_segments:
@@ -354,7 +364,7 @@ def normalize_loop_segments(loop_segments: Any | None) -> list[dict[str, float |
         residence_values = [1.0 for _ in raw_segments]
         residence_total = float(len(raw_segments))
 
-    normalized: list[dict[str, float | str]] = []
+    normalized = _NormalizedSegments()
     for index, segment in enumerate(raw_segments):
         cleanup_weight = segment.get("cleanup_weight", segment.get("cleanup_fraction", 1.0))
         try:

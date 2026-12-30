@@ -309,13 +309,38 @@ source.parameters = [x, y, z]
 
 The transient command uses a scenario-driven, first-order nodal proxy rather than a high-fidelity transient multiphysics solve.
 
-Controls can change at event times:
+Controls change at event times:
 
 - external reactivity insertion in pcm,
 - flow fraction,
 - heat-sink fraction,
 - cleanup multiplier,
-- and sink-temperature offset.
+- sink-temperature offset,
+- redox setpoint shift,
+- impurity ingress multiplier,
+- and gas-stripping efficiency.
+
+An event sets its controls at once or moves them over time. A move from the level
+$u_0$ at time $t_0$ to $u_1$ follows
+
+$$
+u(t)=u_1+(u_0-u_1)\,r(t-t_0),
+\qquad
+r(t)=1-\frac{t}{T},\quad e^{-t/\tau},\quad\text{or}\quad\frac{1}{1+t/\tau}
+$$
+
+for a linear ramp, an exponential approach, and a pump coastdown. The integrators
+only handle steps, so a move is replaced by one step per time step $[t_n,t_{n+1}]$
+that holds the exact mean
+
+$$
+u_n=\frac{1}{t_{n+1}-t_n}\int_{t_n}^{t_{n+1}}u(t)\,dt
+$$
+
+This substitution is second-order accurate in the time step. The explicit Euler
+update of temperatures and power below is first order and dominates the error of
+a run. The syntax, the shipped scenarios, and their sources are in
+[transient-scenarios.md](transient-scenarios.md).
 
 The transient state tracks:
 
@@ -556,9 +581,46 @@ $$
 
 where `A` contains decay, neutron transmutation, fission-yield production,
 online removal, and optional inter-zone transfer terms, while `b` contains
-feed/source terms. The stepper uses SciPy
-`scipy.sparse.linalg.expm_multiply` on a prebuilt sparse CSR augmented
-operator. The repo-local test chain lives at
+feed/source terms. The rates are constant over a step, so one step applies the
+exponential of the augmented operator
+
+$$
+\begin{bmatrix}\mathbf{n}(t+\Delta t)\\ s\end{bmatrix}
+=
+\exp\!\left(
+\Delta t\begin{bmatrix}A & \mathbf{b}/s\\ 0 & 0\end{bmatrix}
+\right)
+\begin{bmatrix}\mathbf{n}(t)\\ s\end{bmatrix}.
+$$
+
+The scale $s$ is a power of two that keeps the 1-norm of the feed column at or
+below $\max(\lVert A\Delta t\rVert_1, 1)$. It does not change the solution;
+without it the feed magnitude (atoms/s) sets the operator norm, which slows
+`expm_multiply` and can make the dense exponential wrong by orders of magnitude.
+
+The method depends on the system size $n$ and the stiffness
+$\lVert A\Delta t\rVert_1$, and `backend` in the depletion artifacts names the
+one that ran:
+
+- `scipy_dense_expm_propagator`: forms the propagator by scaling and squaring,
+  with `scipy.linalg.expm` for the scaled operator, and reuses it for equal
+  steps. Used for $n \le 200$, and up to $n = 2000$ when
+  $n^3 \le 7.5\times 10^4\,\lVert A\Delta t\rVert_1$.
+- `scipy_sparse_expm_multiply`: applies
+  `scipy.sparse.linalg.expm_multiply` to the sparse CSR operator for every step.
+- `none_zero_time_step`: the configured time step is zero, so nothing ran.
+
+Plain squaring loses digits in proportion to $\lVert A\Delta t\rVert_1$, so very
+short half-lives combined with long steps would spoil the long-lived nuclides.
+The dense route prevents this with one extra state that collects the net loss of
+each column of $A$. Every inventory column of the exact extended propagator then
+sums to one, and each squaring is followed by a rescaling that restores that
+sum. Columns whose magnitudes add up to more than 4 are not rescaled; that needs
+a cycle whose branching ratios multiply atoms. The sparse route has no such
+correction, and its rounding error does grow with
+$\lVert A\Delta t\rVert_1$.
+
+The repo-local test chain lives at
 `resources/depletion/tiny_thorium_chain.yaml`, and OpenMC-style XML chain
 imports are supported for realistic depletion-chain handoffs.
 
@@ -727,9 +789,67 @@ $$
 
 where `rho_depletion` depends on fissile and protactinium inventory fractions, and `rho_chemistry` depends on redox and impurity state.
 
+## Global Sensitivity Of The Transient Ensemble
+
+`sensitivity` treats an outcome of a transient, such as peak fuel temperature, as
+a function $Y=f(X_1,\dots,X_d)$ of the $d=11$ independent perturbations that
+`transient-sweep` samples, with the same means, spreads, and bounds. The
+first-order index $S_i$ is the share of the variance that $X_i$ explains alone,
+and the total effect $S_{Ti}$ includes its interactions:
+
+$$
+S_i=\frac{\mathrm{Var}\left(\mathrm{E}[Y\mid X_i]\right)}{\mathrm{Var}(Y)},
+\qquad
+S_{Ti}=\frac{\mathrm{E}\left[\mathrm{Var}(Y\mid X_{\sim i})\right]}{\mathrm{Var}(Y)}
+$$
+
+With independent designs $A$ and $B$ of $N$ rows, and $A_B^{(i)}$ being $A$ with
+column $i$ taken from $B$, the estimators are those of Saltelli (2010) and Jansen
+(1999), with $\bar f$ and $\mathrm{Var}(Y)$ taken over $A$ and $B$ together:
+
+$$
+\widehat{V_i}=\frac1N\sum_{j=1}^{N}\left(f(B)_j-\bar f\right)\left(f(A_B^{(i)})_j-f(A)_j\right),
+\qquad
+\widehat{V_{Ti}}=\frac1{2N}\sum_{j=1}^{N}\left(f(A)_j-f(A_B^{(i)})_j\right)^2
+$$
+
+This costs $N(d+2)$ trajectories. $A$ and $B$ are the two halves of one scrambled
+Sobol sequence in $2d$ dimensions. The analysis is repeated over $R$ independent
+scrambles, and each reported value is the mean of the repeats with the half-width
+$t_{0.975,R-1}\,s/\sqrt R$. The indices are ratios, so they are taken from the
+mean numerator and the mean variance over all repeats, and their interval comes
+from the repeats' deviations from that ratio. Percentiles use the $2N=n$
+trajectories of $A$ and $B$ only. The level $q$ is read between the two order
+statistics around position $q\,(n+\tfrac13)-\tfrac23$, counted from zero, which is
+nearly free of bias in the tails.
+
+A severity $\sigma$ replaces each control level $u$ set by an event with
+$u_0+\sigma(u-u_0)$, where $u_0$ is its nominal value. Fractions, multipliers,
+and efficiencies are kept at or above zero, and efficiencies at or below one.
+
+## Scenario Maps
+
+`scenario-map` evaluates the same outcomes on a grid of event values. At the
+value $v$ for a control with nominal level $u_0$, the event level $u_m$ farthest
+from $u_0$ becomes $v$, and every other level keeps its proportion:
+
+$$
+u\;\to\;u_0+(v-u_0)\,\frac{u-u_0}{u_m-u_0}
+$$
+
+A return to nominal therefore stays one. The axis `severity` scales all controls
+at once, as above, and does so after the other axis has set its value. All points share one scrambled Sobol sample of the 11
+perturbations, so two points differ because of the scenario alone. With a limit
+$L$ on an outcome, the map also gives $P(Y>L)$, the share of trajectories above it.
+The report counts the points where more than 5% of the trajectories lie on the
+adverse side of the limit, which is the lower one for the delayed neutron source.
+
 ## Current Boundaries And Limitations
 
-This document describes the implemented reduced-order model only. It does not imply:
+This document describes the implemented reduced-order model only. Flow, precursor drift and
+kinetics that are resolved in space and coupled exist for one geometry, a box of salt, in a
+solver of their own: see [coupled-cavity.md](coupled-cavity.md). For the reactor cases, this
+model does not imply:
 
 - transient thermal hydraulics,
 - spatially resolved precursor drift or coupled kinetics,

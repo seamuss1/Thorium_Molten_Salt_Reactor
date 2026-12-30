@@ -4,6 +4,7 @@ from pathlib import Path
 
 from thorium_reactor.paths import create_result_bundle
 from thorium_reactor.reporting.plots import (
+    _format_tick_labels,
     generate_summary_plots,
     generate_validation_plot,
     load_figure_catalog,
@@ -530,3 +531,8 @@ def test_benchmark_residual_plot_uses_completed_physics_residuals_only(tmp_path:
     text_values = [element.text or "" for element in root.findall(".//svg:text", SVG_NS)]
     assert "keff_experimental_criticality" in text_values
     assert "expected_cells" not in text_values
+
+
+def test_tick_labels_name_the_place_they_stand_at() -> None:
+    assert _format_tick_labels([0.1, 0.55, 1.0]) == ["0.1", "0.55", "1"]
+    assert _format_tick_labels([700.02, 710.51, 721.0]) == ["700", "710.5", "721"]

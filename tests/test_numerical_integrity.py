@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from conftest import usable_gpu
 
 from thorium_reactor.config import load_case_config
 from thorium_reactor.physics_core import (
@@ -97,24 +98,16 @@ def test_scalar_exact_time_and_analytic_response(config, minimal_summary, event_
     assert history[-1]["control_reactivity_pcm"] == 100
 
 
-@pytest.mark.parametrize("backend", ["python", "numpy", "torch-cpu", "torch-xpu"])
+@pytest.mark.parametrize("backend", ["python", "numpy", "torch-cpu", pytest.param("gpu", marks=pytest.mark.hardware)])
 @pytest.mark.parametrize("event_time", [0, 0.35, 2.5])
 def test_sweep_exact_boundaries_and_analytic_response(config, minimal_summary, backend, event_time):
-    if backend == "torch-xpu":
-        import os
-
-        if os.environ.get("RUN_XPU_NUMERICAL_TESTS") != "1":
-            pytest.skip("Set RUN_XPU_NUMERICAL_TESTS=1 on a supported XPU host.")
-    if backend.startswith("torch"):
+    dtype = "float32" if backend == "gpu" else "float64"
+    if backend == "gpu":
+        backend = usable_gpu()
+        if backend is None:
+            pytest.skip("no GPU with float64")
+    if backend == "torch-cpu":
         pytest.importorskip("torch")
-        from thorium_reactor.accelerators import BackendUnavailable, create_array_backend
-
-        try:
-            probe = create_array_backend(backend, dtype="float32" if backend == "torch-xpu" else "float64", seed=1)
-            probe.full((1,), 1.0)
-            probe.synchronize()
-        except (BackendUnavailable, RuntimeError) as exc:
-            pytest.skip(str(exc))
     args = transient_args(config, minimal_summary, event_time)
     uncertainty = dict.fromkeys(_resolve_uncertainty_model({}), 0.0)
     history, metrics, *_ = _integrate_transient_ensemble(
@@ -123,7 +116,7 @@ def test_sweep_exact_boundaries_and_analytic_response(config, minimal_summary, b
         seed=1,
         uncertainty_model=uncertainty,
         backend_name=backend,
-        dtype="float32" if backend == "torch-xpu" else "float64",
+        dtype=dtype,
     )
     assert history[0]["power_fraction_p50"] == 1
     assert history[-1]["time_s"] == 2.5

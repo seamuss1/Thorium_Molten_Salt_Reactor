@@ -176,6 +176,15 @@ _FIGURE_METADATA: dict[str, dict[str, Any]] = {
         "units": {"x": "s", "y": "C"},
         "conclusion": "Use to present the median response and scenario-envelope spread; this is not calibrated UQ unless distributions are source-backed.",
     },
+    "scenario_map_peak_fuel_temperature": {
+        "title": "Scenario map of peak fuel temperature",
+        "caption": "95th percentile of peak fuel temperature at every point of a scenario map, from the same sampled uncertainties at each point.",
+        "quality_status": "publication_ready",
+        "report_section": "primary",
+        "axes": {"x": "Event value", "y": "Event value or temperature"},
+        "units": {"color": "C"},
+        "conclusion": "Use to show where a scenario's margin ends; this is a reduced-order screening result, not a safety limit.",
+    },
     "validation_summary": {
         "title": "Validation summary",
         "caption": "Counts validation checks by pass, fail, pending, and blocked status.",
@@ -256,7 +265,7 @@ def generate_summary_plots(bundle, summary: dict[str, Any]) -> dict[str, str]:
         ]
         if cash_flow_points:
             cash_flow_path = bundle.plots_dir / "finance_construction_cash_flow.svg"
-            _write_xy_line_chart_svg(
+            write_xy_line_chart_svg(
                 cash_flow_points,
                 cash_flow_path,
                 title=f"{summary['case']} construction cash flow (B USD)",
@@ -351,7 +360,7 @@ def generate_summary_plots(bundle, summary: dict[str, Any]) -> dict[str, str]:
             ]
             if power_points:
                 power_path = bundle.plots_dir / "transient_power.svg"
-                _write_xy_line_chart_svg(
+                write_xy_line_chart_svg(
                     power_points,
                     power_path,
                     title=f"{summary['case']} transient power fraction",
@@ -366,7 +375,7 @@ def generate_summary_plots(bundle, summary: dict[str, Any]) -> dict[str, str]:
             ]
             if fuel_points:
                 fuel_path = bundle.plots_dir / "transient_fuel_temperature.svg"
-                _write_xy_line_chart_svg(
+                write_xy_line_chart_svg(
                     fuel_points,
                     fuel_path,
                     title=f"{summary['case']} transient fuel temperature",
@@ -381,7 +390,7 @@ def generate_summary_plots(bundle, summary: dict[str, Any]) -> dict[str, str]:
             ]
             if redox_points:
                 redox_path = bundle.plots_dir / "transient_redox_state.svg"
-                _write_xy_line_chart_svg(
+                write_xy_line_chart_svg(
                     redox_points,
                     redox_path,
                     title=f"{summary['case']} transient redox state",
@@ -396,7 +405,7 @@ def generate_summary_plots(bundle, summary: dict[str, Any]) -> dict[str, str]:
             ]
             if fissile_points:
                 fissile_path = bundle.plots_dir / "transient_fissile_inventory.svg"
-                _write_xy_line_chart_svg(
+                write_xy_line_chart_svg(
                     fissile_points,
                     fissile_path,
                     title=f"{summary['case']} transient fissile inventory",
@@ -469,6 +478,12 @@ def generate_summary_plots(bundle, summary: dict[str, Any]) -> dict[str, str]:
                     y_label="Fuel temperature (C)",
                 )
                 assets["transient_sweep_fuel_temperature_envelope"] = str(fuel_envelope_path)
+
+    map_path = bundle.root / "scenario_map.json"
+    if summary.get("scenario_map") and map_path.exists():
+        chart_path = bundle.plots_dir / "scenario_map_peak_fuel_temperature.svg"
+        _write_scenario_map_svg(json.loads(map_path.read_text(encoding="utf-8")), chart_path)
+        assets["scenario_map_peak_fuel_temperature"] = str(chart_path)
 
     return _update_plot_manifest(bundle.root / "plots_manifest.json", assets, remove=remove_from_manifest)
 
@@ -802,7 +817,7 @@ def _write_bar_chart_svg(
 
 def _write_line_chart_svg(values: list[float], output_path: Path, title: str) -> None:
     points = [(float(index), float(value)) for index, value in enumerate(values)]
-    _write_xy_line_chart_svg(
+    write_xy_line_chart_svg(
         points,
         output_path,
         title=title,
@@ -811,13 +826,15 @@ def _write_line_chart_svg(values: list[float], output_path: Path, title: str) ->
     )
 
 
-def _write_xy_line_chart_svg(
+def write_xy_line_chart_svg(
     points: list[tuple[float, float]],
     output_path: Path,
     *,
     title: str,
     x_label: str,
     y_label: str,
+    limit: float | None = None,
+    markers: bool = False,
 ) -> None:
     if not points:
         return
@@ -832,7 +849,7 @@ def _write_xy_line_chart_svg(
     chart_height = height - top - bottom
 
     x_values = [point[0] for point in points]
-    y_values = [point[1] for point in points]
+    y_values = [point[1] for point in points] + ([] if limit is None else [limit])
     min_x = min(x_values)
     max_x = max(x_values)
     if math.isclose(min_x, max_x):
@@ -856,6 +873,21 @@ def _write_xy_line_chart_svg(
         return left + ((value - min_x) / x_span) * chart_width
 
     polyline_points = " ".join(f"{value_to_x(x_value):.2f},{value_to_y(y_value):.2f}" for x_value, y_value in points)
+
+    extras: list[str] = []
+    if limit is not None:
+        limit_y = value_to_y(limit)
+        extras.append(_limit_edge(left, limit_y, width - right, limit_y))
+        extras.append(
+            f'<text x="{left}" y="60" font-size="14" fill="#334155">'
+            f"{escape(_limit_note(limit, min(y for _, y in points), max(y for _, y in points)))}</text>"
+        )
+    if markers:
+        extras += [
+            f'<circle cx="{value_to_x(x_value):.2f}" cy="{value_to_y(y_value):.2f}" r="4" fill="#1d4ed8">'
+            f"<title>{escape(f'{x_label} {x_value:g}: {y_value:.1f}')}</title></circle>"
+            for x_value, y_value in points
+        ]
 
     grid_values = _axis_tick_values(min_value, max_value, 5)
     grid_labels = _format_tick_labels(grid_values)
@@ -889,6 +921,7 @@ def _write_xy_line_chart_svg(
   {"".join(grid_lines)}
   {"".join(x_ticks)}
   <polyline fill="none" stroke="#1d4ed8" stroke-width="3" points="{polyline_points}" />
+  {"".join(extras)}
   <text x="{width / 2:.2f}" y="{height - 26}" text-anchor="middle" font-size="13" fill="#334155">{escape(x_label)}</text>
   <text x="24" y="{height / 2:.2f}" text-anchor="middle" font-size="13" fill="#334155" transform="rotate(-90 24 {height / 2:.2f})">{escape(y_label)}</text>
 </svg>
@@ -998,6 +1031,146 @@ def _write_uncertainty_band_chart_svg(
 </svg>
 """
     atomic_write_text(output_path, svg)
+
+
+#: One hue from light to dark, so that darker always means more.
+_SEQUENTIAL_RAMP = (
+    "#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced",
+    "#257de0", "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e",
+)  # fmt: skip
+
+
+def _ramp_color(position: float) -> str:
+    scaled = min(max(position, 0.0), 1.0) * (len(_SEQUENTIAL_RAMP) - 1)
+    lower = min(int(scaled), len(_SEQUENTIAL_RAMP) - 2)
+    ends = [[int(_SEQUENTIAL_RAMP[lower + step][k : k + 2], 16) for k in (1, 3, 5)] for step in (0, 1)]
+    return "#" + "".join(f"{round(a + (b - a) * (scaled - lower)):02x}" for a, b in zip(*ends))
+
+
+#: Temperatures that the color scale of a map covers at least.
+_LEAST_MAP_SPAN_C = 5.0
+
+
+def _write_scenario_map_svg(payload: dict[str, Any], output_path: Path) -> None:
+    """Heatmap over two axes, or a line over one, of the p95 of peak fuel temperature."""
+    outcome = payload["outcomes"]["peak_fuel_temperature_c"]
+    level = outcome["adverse_level"]
+    grid = outcome["quantiles"][level]
+    title = f"{payload['case']}: {payload['scenario']['name']}"
+    axes = payload["axes"]
+    if len(axes) == 1:
+        points = sorted(zip(axes[0]["values"], grid))
+        write_xy_line_chart_svg(
+            points,
+            output_path,
+            title=title,
+            x_label=axes[0]["key"],
+            y_label=f"Peak fuel temperature {level} (C)",
+            limit=outcome.get("limit"),
+            markers=True,
+        )
+        return
+
+    width, height, left, right, top, bottom = 960, 600, 90, 150, 92, 80
+    rows, columns = axes[0]["values"], axes[1]["values"]
+    row_order = sorted(range(len(rows)), key=rows.__getitem__, reverse=True)
+    column_order = sorted(range(len(columns)), key=columns.__getitem__)
+    cell_width, cell_height = (width - left - right) / len(columns), (height - top - bottom) / len(rows)
+    values = [value for row in grid for value in row]
+    low, high = min(values), max(values)
+    # A map that hardly varies should look like one.
+    span = max(high - low, _LEAST_MAP_SPAN_C)
+    # A gap between cells only where they are large enough to spare it.
+    gap = 2.0 if min(cell_width, cell_height) >= 16 else 0.0
+    labelled = cell_width >= 44 and cell_height >= 20
+    cells: list[str] = []
+    for y, row in enumerate(row_order):
+        for x, column in enumerate(column_order):
+            value = grid[row][column]
+            position = (value - low) / span
+            hint = f"{axes[0]['key']} {rows[row]:g}, {axes[1]['key']} {columns[column]:g}: {value:.1f} C"
+            cells.append(
+                f'<rect x="{left + x * cell_width + gap / 2:.2f}" y="{top + y * cell_height + gap / 2:.2f}" '
+                f'width="{cell_width - gap:.2f}" height="{cell_height - gap:.2f}" fill="{_ramp_color(position)}">'
+                f"<title>{escape(hint)}</title></rect>"
+            )
+            if labelled:
+                ink = "#ffffff" if position > 0.45 else "#0f172a"
+                cells.append(
+                    f'<text x="{left + (x + 0.5) * cell_width:.2f}" y="{top + (y + 0.5) * cell_height + 4:.2f}" '
+                    f'text-anchor="middle" font-size="12" fill="{ink}">{value:.0f}</text>'
+                )
+
+    def ticks(count: int, most: int) -> list[int]:
+        step = max(math.ceil((count - 1) / most), 1)
+        return list(range(0, count, step))
+
+    marks: list[str] = []
+    for x in ticks(len(columns), 8):
+        marks.append(
+            f'<text x="{left + (x + 0.5) * cell_width:.2f}" y="{height - bottom + 22}" text-anchor="middle" '
+            f'font-size="12" fill="#5c6670" data-axis="x">{columns[column_order[x]]:.4g}</text>'
+        )
+    for y in ticks(len(rows), 8):
+        marks.append(
+            f'<text x="{left - 10}" y="{top + (y + 0.5) * cell_height + 4:.2f}" text-anchor="end" '
+            f'font-size="12" fill="#5c6670" data-axis="y">{rows[row_order[y]]:.4g}</text>'
+        )
+    limit = outcome.get("limit")
+    if limit is not None and low <= limit < high:
+        # Edges between cells on either side of the limit.
+        above = [[grid[row][column] > limit for column in column_order] for row in row_order]
+        for y, flags in enumerate(above):
+            for x, flag in enumerate(flags):
+                x0, y0 = left + x * cell_width, top + y * cell_height
+                if x + 1 < len(flags) and flags[x + 1] != flag:
+                    marks.append(_limit_edge(x0 + cell_width, y0, x0 + cell_width, y0 + cell_height))
+                if y + 1 < len(above) and above[y + 1][x] != flag:
+                    marks.append(_limit_edge(x0, y0 + cell_height, x0 + cell_width, y0 + cell_height))
+    scale_x, scale_top, scale_height = width - right + 34, top, height - top - bottom
+    scale = [
+        f'<rect x="{scale_x}" y="{scale_top + scale_height * step / 60:.2f}" width="16" '
+        f'height="{scale_height / 60 + 0.5:.2f}" fill="{_ramp_color(1 - (step + 0.5) / 60)}" />'
+        for step in range(60)
+    ]
+    for value in _axis_tick_values(low, low + span, 5):
+        y_position = scale_top + (1 - (value - low) / span) * scale_height
+        scale.append(
+            f'<text x="{scale_x + 24}" y="{y_position + 4:.2f}" font-size="12" fill="#5c6670">{value:.0f}</text>'
+        )
+    if limit is not None and low <= limit < high:
+        y_position = scale_top + (1 - (limit - low) / span) * scale_height
+        scale.append(_limit_edge(scale_x - 4, y_position, scale_x + 20, y_position))
+    note = f"Peak fuel temperature, {level}, in C"
+    if limit is not None:
+        note += f". {_limit_note(limit, low, high)}"
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+  <rect width="{width}" height="{height}" fill="#f8fafc" />
+  <text x="{left}" y="38" font-size="24" font-weight="700" fill="#0f172a">{escape(title)}</text>
+  <text x="{left}" y="66" font-size="14" fill="#334155">{escape(note)}</text>
+  <g shape-rendering="crispEdges">{"".join(cells)}</g>
+  {"".join(marks)}
+  {"".join(scale)}
+  <text x="{left + (width - left - right) / 2:.2f}" y="{height - 24}" text-anchor="middle" font-size="13" fill="#334155">{escape(axes[1]["key"])}</text>
+  <text x="24" y="{top + scale_height / 2:.2f}" text-anchor="middle" font-size="13" fill="#334155" transform="rotate(-90 24 {top + scale_height / 2:.2f})">{escape(axes[0]["key"])}</text>
+</svg>
+"""
+    atomic_write_text(output_path, svg)
+
+
+def _limit_note(limit: float, low: float, high: float) -> str:
+    if limit >= high:
+        return f"No point is above the limit of {limit:g} C"
+    if limit < low:
+        return f"Every point is above the limit of {limit:g} C"
+    return f"Black line: limit of {limit:g} C"
+
+
+def _limit_edge(x1: float, y1: float, x2: float, y2: float) -> str:
+    return (
+        f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" stroke="#0f172a" '
+        'stroke-width="2.5" stroke-linecap="round" />'
+    )
 
 
 def _write_schedule_gantt_svg(phases: list[dict[str, Any]], output_path: Path, *, title: str) -> None:
@@ -1113,9 +1286,13 @@ def _format_tick_labels(values: list[float]) -> list[str]:
         return []
 
     candidates: list[tuple[int, float, int, list[str]]] = []
+    # Farther than this from its tick a label would name another place on the axis.
+    slack = 0.02 * (max(values) - min(values)) or math.inf
 
     def add_candidate(labels: list[str], preference: int) -> None:
         if len(set(labels)) != len(labels):
+            return
+        if any(abs(float(label.replace(",", "")) - value) > slack for label, value in zip(labels, values)):
             return
         max_length = max(len(label) for label in labels)
         average_length = sum(len(label) for label in labels) / len(labels)

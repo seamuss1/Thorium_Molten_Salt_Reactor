@@ -214,6 +214,17 @@ Characterization tests are a hard prerequisite. Also missing: tests for
    validators makes malformed config silently accepted. That is a deliberate
    reduction in strictness, not dead-code removal.
 
+5. **The transient model exists four times**: one trajectory at a time in
+   `transient.py`, the sweep's reference in `transient_sweep.py`, array operations
+   in `ensemble_kernel.py`, and OpenCL C in `kernels/trajectory.cl`. A change to the
+   physics has to be made in all four. `tests/test_model_agreement.py` moves every
+   control on `flagship_grid_msr` and compares the first three to the six decimals
+   that they record; `tests/test_trajectory_engine.py` compares the kernel with the
+   arrays to 1e-10 on the first scenario of every case, and for every control. A
+   missed copy fails there, but the work is still fourfold. The array version is what runs without a
+   GPU. The PyTorch backends no longer earn their keep wherever OpenCL works;
+   dropping them would remove most of `TorchBackend` and `_TorchKernel`.
+
 ## Already done
 
 For context, so these are not re-proposed:
@@ -227,6 +238,6 @@ For context, so these are not re-proposed:
   dev-tooling tail, `scripts/dev_preview_server.py`,
   `docker-compose.openmc.yml`, the GPU viability experiment tree, five
   consumer-free functions, and two dead config fossils.
-- Removed the dead `numpy_dense_expm_fallback` branch and `except Exception:` SciPy guard in `depletion/matrix.py`; depletion now assembles sparse CSR directly via COO triplets and prebuilds the augmented `expm_multiply` operator.
+- Removed the dead `numpy_dense_expm_fallback` branch and `except Exception:` SciPy guard in `depletion/matrix.py`; depletion now assembles sparse CSR directly via COO triplets.
 - Purged 15 MB of 2022 archive solver scratch and rewrote `.gitignore`,
   including anchoring the stray-solver-output patterns to the repository root.

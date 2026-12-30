@@ -1,9 +1,43 @@
+import os
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from thorium_reactor.accelerators import GPU_ARRAY_BACKENDS, create_array_backend
 from thorium_reactor.msd_tp import clear_database_cache
+from thorium_reactor.opencl_device import DEVICE_TYPE_VARIABLE
+
+
+@cache
+def usable_opencl(devices: int = 1, *, dtype: str = "float64") -> bool:
+    """Whether the per-trajectory kernels have ``devices`` matching devices to run on."""
+    try:
+        return len(create_array_backend("opencl", dtype=dtype).matching_device_indices()) >= devices
+    except Exception:
+        # Whoever names a device type, as CI does, expects the kernels to be tested
+        # and not skipped.
+        if os.environ.get(DEVICE_TYPE_VARIABLE):
+            raise
+        return False
+
+
+@cache
+def usable_gpu(devices: int = 1) -> str | None:
+    """The first GPU backend with ``devices`` matching cards that have float64.
+
+    Integrated GPUs without float64 are not supported hardware, so tests marked
+    ``hardware`` skip on them.
+    """
+    for name in GPU_ARRAY_BACKENDS:
+        try:
+            backend = create_array_backend(name, dtype="float64", seed=1)
+            if len(backend.matching_device_indices()) >= devices:
+                return name
+        except Exception:
+            continue
+    return None
 
 
 def build_minimal_summary() -> dict[str, Any]:

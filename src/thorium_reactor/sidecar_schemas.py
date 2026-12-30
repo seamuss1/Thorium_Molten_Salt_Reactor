@@ -127,6 +127,145 @@ def validate_figure_catalog(payload: Any, *, artifact: str = "plots_manifest.jso
     return data
 
 
+def validate_transient_sensitivity(payload: Any, *, artifact: str = "transient_sensitivity.json") -> dict[str, Any]:
+    """Validate a sensitivity analysis: attributed, healthy, and with an index behind every claim."""
+    data = _require_mapping(payload, artifact, "<root>")
+    for field in ("case", "model", "backend"):
+        _require_str(data, artifact, field, value=data.get(field))
+    report = _require_mapping(data.get("backend_report"), artifact, "backend_report")
+    if report.get("selected") != data.get("backend"):
+        raise SidecarValidationError(artifact, "backend", "disagrees with backend_report.selected")
+    checks = _require_mapping(data.get("numerical_checks"), artifact, "numerical_checks")
+    if checks.get("status") != "ok" or not all(checks.get("checks", {}).values()):
+        raise SidecarValidationError(artifact, "numerical_checks.status", f"is {checks.get('status')!r}")
+    design = _require_mapping(data.get("design"), artifact, "design")
+    cases = data.get("cases")
+    if not isinstance(cases, list) or not cases:
+        raise SidecarValidationError(artifact, "cases", "must be a non-empty list")
+    parameters = [str(item.get("name")) for item in data.get("parameters", []) if isinstance(item, dict)]
+    if not parameters:
+        raise SidecarValidationError(artifact, "parameters", "must list the sampled inputs")
+    trajectories = design.get("trajectories")
+    if (
+        not isinstance(trajectories, int)
+        or trajectories < 1
+        or trajectories
+        != len(cases) * (design.get("replicates") or 0) * (design.get("trajectories_per_replicate") or 0)
+    ):
+        raise SidecarValidationError(artifact, "design.trajectories", "disagrees with the cases and replicates run")
+    for number, case in enumerate(cases):
+        outcomes = _require_mapping(_require_mapping(case, artifact, "cases").get("outcomes"), artifact, "outcomes")
+        if not outcomes:
+            raise SidecarValidationError(artifact, f"cases[{number}].outcomes", "must not be empty")
+        for name, outcome in outcomes.items():
+            field = f"cases[{number}].outcomes.{name}"
+            entry = _require_mapping(outcome, artifact, field)
+            if entry.get("status") not in ("resolved", "constant"):
+                raise SidecarValidationError(artifact, f"{field}.status", "must be 'resolved' or 'constant'")
+            if entry["status"] == "resolved":
+                for index in ("first_order", "total_effect"):
+                    shares = _require_mapping(entry.get(index), artifact, f"{field}.{index}")
+                    for parameter in parameters:
+                        share = _require_mapping(shares.get(parameter), artifact, f"{field}.{index}.{parameter}")
+                        for part in ("estimate", "ci95"):
+                            value = share.get(part)
+                            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                                raise SidecarValidationError(
+                                    artifact, f"{field}.{index}.{parameter}.{part}", "must be a finite number"
+                                )
+    return data
+
+
+def validate_transport_convergence(payload: Any, *, artifact: str = "transport_convergence.json") -> dict[str, Any]:
+    """Validate a grid-convergence study: every level solved, and every output accounted for."""
+    data = _require_mapping(payload, artifact, "<root>")
+    if data.get("status") != "completed":
+        raise SidecarValidationError(artifact, "status", f"is {data.get('status')!r}; expected 'completed'")
+    levels = data.get("levels")
+    if not isinstance(levels, list) or len(levels) < 3:
+        raise SidecarValidationError(artifact, "levels", "must list at least three meshes")
+    factors = []
+    for index, level in enumerate(levels):
+        record = _require_mapping(level, artifact, f"levels[{index}]")
+        if record.get("status") != "completed":
+            raise SidecarValidationError(artifact, f"levels[{index}].status", f"is {record.get('status')!r}")
+        factors.append(
+            _require_finite_number(record.get("refinement_factor"), artifact, f"levels[{index}]", positive=True)
+        )
+    if factors != sorted(set(factors)):
+        raise SidecarValidationError(artifact, "levels", "must run from the coarsest mesh to the finest")
+    fields = data.get("fields")
+    if not isinstance(fields, list) or not fields:
+        raise SidecarValidationError(artifact, "fields", "must be a non-empty list")
+    records = [
+        record
+        for group in (_require_mapping(data.get("totals"), artifact, "totals"), *fields)
+        for record in _require_mapping(group, artifact, "fields").values()
+        if isinstance(record, dict)
+    ]
+    found = [record.get("status") for record in records]
+    if data.get("output_count") != len(records):
+        raise SidecarValidationError(artifact, "output_count", f"is not the {len(records)} outputs recorded")
+    if data.get("outputs_by_status") != {status: found.count(status) for status in found}:
+        raise SidecarValidationError(artifact, "outputs_by_status", "disagrees with the outputs recorded")
+    fractions = [record["gci_fraction"] for record in records if record.get("gci_fraction") is not None]
+    for fraction in fractions:
+        _require_finite_number(fraction, artifact, "gci_fraction", non_negative=True)
+    if data.get("outputs_with_gci_fraction") != len(fractions):
+        raise SidecarValidationError(artifact, "outputs_with_gci_fraction", f"is not {len(fractions)}")
+    if data.get("largest_gci_fraction") != max(fractions, default=None):
+        raise SidecarValidationError(artifact, "largest_gci_fraction", "is not the largest of the outputs recorded")
+    return data
+
+
+def validate_scenario_map(payload: Any, *, artifact: str = "scenario_map.json") -> dict[str, Any]:
+    """Validate a scenario map: attributed, healthy, and with a value at every point it claims."""
+    data = _require_mapping(payload, artifact, "<root>")
+    for field in ("case", "model", "backend"):
+        _require_str(data, artifact, field, value=data.get(field))
+    report = _require_mapping(data.get("backend_report"), artifact, "backend_report")
+    if report.get("selected") != data.get("backend"):
+        raise SidecarValidationError(artifact, "backend", "disagrees with backend_report.selected")
+    checks = _require_mapping(data.get("numerical_checks"), artifact, "numerical_checks")
+    if checks.get("status") != "ok":
+        raise SidecarValidationError(artifact, "numerical_checks.status", f"is {checks.get('status')!r}")
+    axes = data.get("axes")
+    if not isinstance(axes, list) or not axes:
+        raise SidecarValidationError(artifact, "axes", "must be a non-empty list")
+    shape = [len(_require_mapping(axis, artifact, "axes").get("values") or []) for axis in axes]
+    if math.prod(shape) != data.get("points") or not data.get("points"):
+        raise SidecarValidationError(artifact, "points", "disagrees with the axes")
+    outcomes = _require_mapping(data.get("outcomes"), artifact, "outcomes")
+    if not outcomes:
+        raise SidecarValidationError(artifact, "outcomes", "must not be empty")
+    for name, outcome in outcomes.items():
+        entry = _require_mapping(outcome, artifact, f"outcomes.{name}")
+        grids = {
+            **{label: entry.get(label) for label in ("mean", "minimum", "maximum")},
+            **_require_mapping(entry.get("quantiles"), artifact, f"outcomes.{name}"),
+        }
+        if "limit" in entry or "probability_above_limit" in entry:
+            _require_finite_number(entry.get("limit"), artifact, f"outcomes.{name}.limit")
+            if not _is_finite_grid(entry.get("probability_above_limit"), shape, low=0.0, high=1.0):
+                raise SidecarValidationError(
+                    artifact, f"outcomes.{name}.probability_above_limit", f"must be from 0 to 1 and shaped {shape}"
+                )
+        for label, grid in grids.items():
+            if not _is_finite_grid(grid, shape):
+                raise SidecarValidationError(artifact, f"outcomes.{name}.{label}", f"must be finite and shaped {shape}")
+    return data
+
+
+def _is_finite_grid(grid: Any, shape: list[int], *, low: float = -math.inf, high: float = math.inf) -> bool:
+    if not shape:
+        return isinstance(grid, (int, float)) and math.isfinite(grid) and low <= grid <= high
+    return (
+        isinstance(grid, list)
+        and len(grid) == shape[0]
+        and all(_is_finite_grid(row, shape[1:], low=low, high=high) for row in grid)
+    )
+
+
 def validate_transient_sweep(payload: Any, *, artifact: str = "transient_sweep.json") -> dict[str, Any]:
     """Validate the accelerated ensemble artifact.
 
@@ -263,7 +402,10 @@ _SIDECAR_VALIDATORS = {
     "result_claims.json": validate_result_claims,
     "plots_manifest.json": validate_figure_catalog,
     "transient_sweep.json": validate_transient_sweep,
+    "transient_sensitivity.json": validate_transient_sensitivity,
+    "scenario_map.json": validate_scenario_map,
     "transport_summary.json": validate_transport_summary,
+    "transport_convergence.json": validate_transport_convergence,
     "depletion_summary.json": validate_depletion_summary,
     "transport_solution.schema.json": validate_npz_schema,
     "depletion_matrix.schema.json": validate_npz_schema,
@@ -284,13 +426,16 @@ def validate_bundle_sidecars(bundle_dir: Path) -> list[str]:
             continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"{name}: not readable as JSON ({exc}).")
             continue
         try:
             validator(payload, artifact=name)
         except SidecarValidationError as exc:
             errors.append(str(exc))
+        except (TypeError, ValueError, AttributeError, LookupError) as exc:
+            # A value of a type no validator expects must not hide the other sidecars.
+            errors.append(f"{name}: malformed ({type(exc).__name__}: {exc}).")
     return errors
 
 

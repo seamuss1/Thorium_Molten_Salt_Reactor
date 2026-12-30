@@ -19,6 +19,104 @@ from thorium_reactor.sidecar_schemas import validate_bundle_sidecars
 LOGGER = logging.getLogger(__name__)
 
 
+def _transport_convergence_lines(section: dict[str, Any]) -> list[str]:
+    statuses = ", ".join(f"{count} {name}" for name, count in section["outputs_by_status"].items())
+    largest = section["largest_gci_fraction"]
+    index = "n/a" if largest is None else f"{100 * largest:.3g}%"
+    lines = [
+        "| Refinement | Radial x axial cells | Time step (s) | Steps |",
+        "| --- | --- | --- | --- |",
+    ]
+    for level in section["levels"]:
+        lines.append(
+            f"| {level['refinement_factor']} | {level['radial_cells']} x {level['axial_cells']} | "
+            f"{level['effective_time_step_s']:.4g} | {level['step_count']} |"
+        )
+    lines.extend(
+        [
+            "",
+            f"- Outputs: `{section['output_count']}` ({statuses})",
+            f"- In the asymptotic range: `{section['outputs_in_asymptotic_range']}`",
+            f"- Largest grid convergence index on the finest mesh: `{index}`, over the "
+            f"`{section['outputs_with_gci_fraction']}` outputs that have one",
+            f"- Device: `{section.get('device', 'n/a')}`",
+            f"- Full results: `{section['artifact']}`",
+            "",
+            str(section["scope_note"]),
+        ]
+    )
+    return lines
+
+
+def _scenario_map_lines(section: dict[str, Any]) -> list[str]:
+    axes = "; ".join(
+        f"`{axis['key']}` from {axis['from']:g} to {axis['to']:g} in {axis['count']}" for axis in section["axes"]
+    )
+    lines = [
+        f"- Scenario: `{section['scenario_name']}`, varying {axes}",
+        f"- Device: `{section.get('device', 'n/a')}` ({section.get('dtype', 'n/a')})",
+        f"- Trajectories: `{section['trajectories']}` (`{section['points']}` points of `{section['samples_per_point']}`)",
+        f"- Full results: `{section.get('history_path', 'n/a')}`",
+        "",
+        "| Outcome | Level | Mildest point | Worst point |",
+        "| --- | --- | --- | --- |",
+    ]
+
+    def place(where: dict[str, float]) -> str:
+        return ", ".join(f"{key} {value:g}" for key, value in where.items())
+
+    for name, outcome in section["outcomes"].items():
+        lines.append(
+            f"| {name} ({outcome['units']}) | {outcome['level']} | {outcome['mildest']:.4g} at "
+            f"{place(outcome['mildest_at'])} | {outcome['worst']:.4g} at {place(outcome['worst_at'])} |"
+        )
+    for name, outcome in section["outcomes"].items():
+        if "limit" in outcome:
+            lines.extend(
+                [
+                    "",
+                    f"`{name}` has more than a 5% chance of "
+                    f"{'exceeding' if outcome['adverse_side'] == 'above' else 'not exceeding'} "
+                    f"{outcome['limit']:g} {outcome['units']} at "
+                    f"{outcome['points_beyond_limit_5_percent']} of {section['points']} points.",
+                ]
+            )
+    return lines
+
+
+def _sensitivity_lines(section: dict[str, Any]) -> list[str]:
+    design = section.get("design", {})
+    lines = [
+        f"- Device: `{section.get('device', 'n/a')}` ({section.get('dtype', 'n/a')})",
+        f"- Trajectories: `{design.get('trajectories', 'n/a')}` "
+        f"(`{design.get('replicates', 'n/a')}` replicates of `{design.get('base_samples', 'n/a')}` base samples)",
+        f"- Full results: `{section.get('history_path', 'n/a')}`",
+        "- A driver's total effect is the share of an outcome's variance it takes part in, interactions included, "
+        "with the 95% confidence half-width. Shares can add up to more than 1.",
+    ]
+    for case in section.get("cases", []):
+        lines.extend(
+            [
+                "",
+                f"### {case['scenario']}, severity {case['severity']:g}",
+                "",
+                "| Outcome | Mean | Adverse 5% level | Farthest resolved level | Main drivers (total effect) |",
+                "| --- | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for name, outcome in case["outcomes"].items():
+            tail = outcome["adverse_tail"]
+            drivers = ", ".join(
+                f"{item['parameter']} {item['total_effect']['estimate']:.3f} ± {item['total_effect']['ci95']:.3f}"
+                for item in outcome["drivers"]
+            )
+            lines.append(
+                f"| {name} ({outcome['units']}) | {outcome['mean']:.4g} | {tail['value']:.4g} ({tail['level']}) "
+                f"| {tail['farthest_value']:.4g} ({tail['farthest_level']}) | {drivers or 'constant'} |"
+            )
+    return lines
+
+
 def generate_report(
     case_name: str,
     config: dict[str, Any],
@@ -547,6 +645,10 @@ def generate_report(
                 if decay_heat.get("source"):
                     lines.append(f"- Decay-heat transport source: `{decay_heat.get('source')}`")
 
+    convergence = summary.get("transport_convergence", {})
+    if convergence:
+        lines.extend(["", "## Transport Grid Convergence", "", *_transport_convergence_lines(convergence)])
+
     transport_solver = summary.get("transport_solver", {})
     if transport_solver:
         mesh = transport_solver.get("mesh", {})
@@ -761,6 +863,8 @@ def generate_report(
         lines.append(f"- Status: `{transient_sweep.get('status', 'n/a')}`")
         lines.append(f"- Scenario: `{transient_sweep.get('scenario_name', 'n/a')}`")
         lines.append(f"- Backend: `{transient_sweep.get('backend', 'n/a')}`")
+        if transient_sweep.get("device"):
+            lines.append(f"- Device: `{transient_sweep['device']}`")
         lines.append(f"- Samples: `{transient_sweep.get('samples', 'n/a')}`")
         lines.append(f"- Seed: `{transient_sweep.get('seed', 'n/a')}`")
         ensemble_definition = transient_sweep.get("ensemble_definition", {})
@@ -792,6 +896,12 @@ def generate_report(
         lines.append(f"- Duration (s): `{transient_sweep.get('duration_s', 'n/a')}`")
         lines.append(f"- Time step (s): `{transient_sweep.get('time_step_s', 'n/a')}`")
         lines.append(f"- Event count: `{transient_sweep.get('event_count', 'n/a')}`")
+        recorded, steps = transient_sweep.get("history_points"), transient_sweep.get("step_count")
+        if recorded and steps and recorded < steps:
+            lines.append(
+                f"- Percentiles are taken at `{recorded}` recorded steps of `{steps}`, so a p95 peak between two of "
+                "them is missed; the maxima cover every step"
+            )
         lines.append(f"- Peak power fraction p95: `{transient_sweep.get('peak_power_fraction_p95', 'n/a')}`")
         lines.append(f"- Peak power fraction max: `{transient_sweep.get('peak_power_fraction_max', 'n/a')}`")
         lines.append(f"- Peak fuel temperature p95 (C): `{transient_sweep.get('peak_fuel_temperature_c_p95', 'n/a')}`")
@@ -814,6 +924,14 @@ def generate_report(
         )
         lines.append(f"- Peak corrosion index p95: `{transient_sweep.get('peak_corrosion_index_p95', 'n/a')}`")
         lines.append(f"- Sweep history: `{transient_sweep.get('history_path', 'n/a')}`")
+
+    transient_sensitivity = summary.get("transient_sensitivity", {})
+    if transient_sensitivity:
+        lines.extend(["", "## Transient Sensitivity", "", *_sensitivity_lines(transient_sensitivity)])
+
+    scenario_map = summary.get("scenario_map", {})
+    if scenario_map:
+        lines.extend(["", "## Scenario Map", "", *_scenario_map_lines(scenario_map)])
 
     uncertainty_sweep = summary.get("uncertainty_sweep", {})
     uncertainty_budget = summary.get("uncertainty_budget", {})
@@ -1455,6 +1573,24 @@ def _materialize_result_claims(
                 "claim": "Transient sweep percentiles describe an ensemble envelope, not deterministic UQ unless source-backed distributions are declared.",
                 "status": "completed_result",
                 "evidence_artifact": "transient_sweep.json",
+                "evidence_tier": "proxy_ensemble",
+            }
+        )
+    if summary.get("transient_sensitivity"):
+        claims.append(
+            {
+                "claim": "Sensitivity indices rank the configured input spreads within the reduced-order model; they do not rank uncertainties that the model or the spreads leave out.",
+                "status": "completed_result",
+                "evidence_artifact": "transient_sensitivity.json",
+                "evidence_tier": "proxy_ensemble",
+            }
+        )
+    if summary.get("scenario_map"):
+        claims.append(
+            {
+                "claim": "Scenario maps screen event severity within the reduced-order model; a boundary on the map is not a safety limit.",
+                "status": "completed_result",
+                "evidence_artifact": "scenario_map.json",
                 "evidence_tier": "proxy_ensemble",
             }
         )

@@ -167,6 +167,63 @@ transient:
       events:
         - time_s: 5.0
           reactivity_step_pcm: 45.0
+    # The library below is described, with its sources, in docs/transient-scenarios.md.
+    - name: unprotected_loss_of_flow
+      basis: >-
+        Source: flow lost within 10 s in a 2 MWth TMSR model (Energies 19, 964). Assumption: linear, and flow stops at
+        20%, not zero.
+      duration_s: 1800.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, ramp_s: 10.0, flow_fraction: 0.2 }
+    - name: unprotected_loss_of_heat_sink
+      basis: >-
+        Source: heat removal lost linearly in 1 s, the bounding MSFR case of Gerardin et al. (PHYTRA4, 2018).
+      duration_s: 1800.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, ramp_s: 1.0, heat_sink_fraction: 0.0 }
+    - name: control_rod_withdrawal
+      basis: >-
+        Source: worth table and 0.8 cm/s speed of a 2 MWth TMSR (Nuclear Techniques 43, 090606). Assumption: no trip.
+      duration_s: 900.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, ramp_s: 25.0, reactivity_step_pcm: 8.0 }
+        - { time_s: 35.0, ramp_s: 25.0, reactivity_step_pcm: 57.0 }
+        - { time_s: 60.0, ramp_s: 25.0, reactivity_step_pcm: 141.0 }
+        - { time_s: 85.0, ramp_s: 25.0, reactivity_step_pcm: 192.0 }
+        - { time_s: 110.0, ramp_s: 25.0, reactivity_step_pcm: 302.0 }
+        - { time_s: 135.0, ramp_s: 25.0, reactivity_step_pcm: 378.0 }
+        - { time_s: 160.0, ramp_s: 25.0, reactivity_step_pcm: 443.0 }
+        - { time_s: 185.0, ramp_s: 25.0, reactivity_step_pcm: 475.0 }
+        - { time_s: 210.0, ramp_s: 25.0, reactivity_step_pcm: 479.0 }
+    - name: overcooling
+      basis: >-
+        Source: 20 K linear drop in 10 s of a 2 MWth TMSR model (Energies 19, 964). Assumption: applied to the sink, not
+        the core inlet.
+      duration_s: 1000.0
+      time_step_s: 0.1
+      events:
+        - { time_s: 10.0, ramp_s: 10.0, sink_temp_offset_c: -20.0 }
+    - name: station_blackout
+      basis: >-
+        Source: both salt pumps and the radiator fan trip at once in an MSRE study (Energies 18, 2179). Assumption: the
+        heat sink goes with them, in the shapes of the two loss scenarios above.
+      duration_s: 3600.0
+      time_step_s: 0.05
+      events:
+        - { time_s: 10.0, ramp_s: 10.0, flow_fraction: 0.2 }
+        - { time_s: 10.0, ramp_s: 1.0, heat_sink_fraction: 0.0 }
+    - name: loss_of_xenon_removal
+      basis: >-
+        Assumption: imposed reactivity, because the xenon state of this model cannot show a loss of removal. Size from
+        MSR-FUJI (0.6% unstripped, 0.06% stripped), rate from Xe-135 decay alone (552 min half-life).
+      duration_s: 144000.0
+      time_step_s: 1.0
+      events:
+        - { time_s: 3600.0, gas_stripping_efficiency: 0.0 }
+        - { time_s: 3600.0, exponential_time_constant_s: 47782.0, reactivity_step_pcm: -540.0 }
 depletion:
   chain: thorium_u233_cleanup_proxy
   cleanup_scenario: surrogate_core_cleanup

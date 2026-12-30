@@ -327,11 +327,13 @@ def _accelerator_summary() -> dict[str, Any]:
         return summary
     summary["torch_version"] = getattr(torch, "__version__", None)
     try:
-        if hasattr(torch, "xpu") and torch.xpu.is_available():
-            summary["xpu_device_count"] = int(torch.xpu.device_count())
-            summary["xpu_devices"] = [torch.xpu.get_device_name(i) for i in range(torch.xpu.device_count())]
+        for kind in ("xpu", "cuda"):
+            gpu = getattr(torch, kind, None)
+            if gpu is not None and gpu.is_available():
+                summary[f"{kind}_device_count"] = int(gpu.device_count())
+                summary[f"{kind}_devices"] = [gpu.get_device_name(i) for i in range(gpu.device_count())]
     except Exception:
-        summary["xpu_devices"] = None
+        summary["gpu_query_failed"] = True
     return summary
 
 

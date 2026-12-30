@@ -1,0 +1,45 @@
+name: loss_of_flow_and_heat_sink
+title: "Loss of forced flow and most of the heat sink, then overcooling, in a stirred cube of fuel salt"
+basis: >-
+  Extends the CNRS benchmark cavity (Tiberga et al. 2020) to three dimensions and to turbulent flow.
+  From the benchmark: nuclear data, density, heat capacity, expansion, reference temperature, power
+  density, heat sink and lid speed. Assumptions made for this scenario: the cube, a viscosity 250 times
+  lower than the benchmark's (which was chosen to keep its flow laminar), Prandtl and Schmidt numbers
+  that keep its molecular diffusivities, and every event. Decay heat groups: Dalinger et al. 2025,
+  arXiv:2507.04129, for the molten salt fast reactor. A numerical experiment, not a model of a plant.
+nuclear_data: msfr_groups.yaml
+salt:
+  density_kg_m3: 2000.0
+  viscosity_m2_s: 1.0e-4
+  volumetric_heat_capacity_j_m3_k: 6.15e+6
+  expansion_per_k: 2.0e-4
+  prandtl: 1230.0
+  schmidt: 8.0e+5
+  reference_temperature_k: 900.0
+box:
+  size_m: [2.0, 2.0, 2.0]
+  cells: [256, 256, 256]
+power_w: 2.0e+9
+cooling_w_m3_k: 1.0e+6
+lid_speed_m_s: 0.5
+turbulence_model: vreman
+decay_heat:
+  - {power_fraction: 0.0117, decay_constant_per_s: 0.1974}
+  - {power_fraction: 0.0129, decay_constant_per_s: 0.0168}
+  - {power_fraction: 0.0186, decay_constant_per_s: 3.58e-4}
+run:
+  spin_up:
+    - {cells: 64, duration_s: 100.0}
+    - {cells: 128, duration_s: 20.0}
+    - {cells: 256, duration_s: 6.0}
+  duration_s: 160.0
+  record_interval_s: 0.1
+  frame_interval_s: 1.0
+  courant: 0.6
+events:
+  # The drive trips: the lid coasts down.
+  - {time_s: 5.0, lid_speed_m_s: 0.0, time_constant_s: 6.0}
+  # Most of the heat sink is lost with it.
+  - {time_s: 5.0, cooling_fraction: 0.2, ramp_s: 5.0}
+  # It returns too strongly, onto hot salt.
+  - {time_s: 90.0, cooling_fraction: 1.5, ramp_s: 2.0}

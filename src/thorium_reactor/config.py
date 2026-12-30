@@ -15,6 +15,7 @@ from thorium_reactor.modeling import (
     MODEL_MATERIAL_REPRESENTATIONS,
 )
 from thorium_reactor.precursors import SUPPORTED_PRECURSOR_TRANSPORT_MODELS
+from thorium_reactor.time_grid import EVENT_ALIASES, NOMINAL_CONTROLS, SHAPE_KEYS, event_shape, repeat_schedule
 
 REQUIRED_CASE_KEYS = (
     "reactor",
@@ -53,6 +54,8 @@ SUPPORTED_DETERMINISTIC_NEUTRONICS_METHODS = {
     "sp3",
     "transport",
 }
+_TRANSIENT_CONTROLS = {*NOMINAL_CONTROLS, "gas_stripping_efficiency"}
+_SCENARIO_KEYS = {"name", "duration_s", "time_step_s", "events", "schedule", "basis"}
 
 
 class ConfigError(ValueError):
@@ -365,9 +368,12 @@ def _validate_optional_transient_settings(path: Path, transient: Any) -> None:
     if not isinstance(transient, Mapping):
         raise ConfigError(f"Case config {path} optional 'transient' section must be a mapping.")
     _validate_transient_timing(path, transient, "transient")
+    if "schedule" in transient:
+        raise ConfigError(f"Case config {path} transient.schedule must be part of a scenario in transient.scenarios.")
     _validate_transient_events(
         path, transient.get("events", []), "transient.events", transient.get("duration_s", 120.0)
     )
+    _require_known_ramp_starts(path, {"events": transient.get("events", [])}, "transient.events")
     for field_name in (
         "duration_s",
         "time_step_s",
@@ -451,14 +457,21 @@ def _validate_optional_transient_settings(path: Path, transient: Any) -> None:
             if not isinstance(name, str) or not name.strip() or name in names:
                 raise ConfigError(f"Case config {path} transient.scenarios[{index}].name must be nonempty and unique.")
             names.add(name)
+            _reject_unknown_keys(path, scenario, f"transient.scenarios[{index}]", _SCENARIO_KEYS)
+            basis = scenario.get("basis", "none given")
+            if not isinstance(basis, str) or not basis.strip():
+                raise ConfigError(f"Case config {path} transient.scenarios[{index}].basis must be a nonempty string.")
             timing = {**transient, **scenario}
             _validate_transient_timing(path, timing, f"transient.scenarios[{index}]")
+            duration = timing.get("duration_s", 120.0)
             _validate_transient_events(
-                path,
-                scenario.get("events", []),
-                f"transient.scenarios[{index}].events",
-                timing.get("duration_s", 120.0),
+                path, scenario.get("events", []), f"transient.scenarios[{index}].events", duration
             )
+            if "schedule" in scenario:
+                _validate_transient_schedule(
+                    path, scenario["schedule"], f"transient.scenarios[{index}].schedule", duration
+                )
+            _require_known_ramp_starts(path, scenario, f"transient.scenarios[{index}]")
 
 
 def validate_transient_scenario(transient: Mapping[str, Any], name: str | None) -> None:
@@ -486,29 +499,87 @@ def _validate_transient_timing(path: Path, settings: Mapping[str, Any], prefix: 
         raise ConfigError(f"Case config {path} {prefix}.duration_s must be positive.")
 
 
-def _validate_transient_events(path: Path, events: Any, prefix: str, duration: float) -> None:
+def _validate_transient_events(path: Path, events: Any, prefix: str, end: float, *, limit: str = "duration_s") -> None:
+    """Check a list of events that has to fit into ``[0, end]``, a span the case calls ``limit``."""
     if not isinstance(events, list):
         raise ConfigError(f"Case config {path} {prefix} must be a list.")
-    nonnegative = {"flow_fraction", "heat_sink_fraction", "cleanup_multiplier", "impurity_ingress_multiplier"}
-    numeric = nonnegative | {
-        "reactivity_step_pcm",
-        "secondary_sink_temp_offset_c",
-        "redox_setpoint_shift_ev",
-        "gas_stripping_efficiency",
-    }
     for index, event in enumerate(events, start=1):
         field = f"{prefix}[{index}]"
         if not isinstance(event, Mapping):
             raise ConfigError(f"Case config {path} {field} must be a mapping.")
         time = _require_number(path, f"{field}.time_s", event.get("time_s", 0.0))
-        if not 0 <= time <= duration:
-            raise ConfigError(f"Case config {path} {field}.time_s must be within [0, duration_s].")
-        for key in numeric & event.keys():
+        if not 0 <= time <= end:
+            raise ConfigError(f"Case config {path} {field}.time_s must be within [0, {limit}].")
+        moved = [key for key in event if key != "time_s" and key not in SHAPE_KEYS]
+        for key in moved:
+            control = EVENT_ALIASES.get(key, key)
+            if control not in _TRANSIENT_CONTROLS:
+                supported = ", ".join(sorted({*_TRANSIENT_CONTROLS, *EVENT_ALIASES, *SHAPE_KEYS}))
+                raise ConfigError(f"Case config {path} {field}.{key} is not an event key. Supported keys: {supported}.")
             value = _require_number(path, f"{field}.{key}", event[key])
-            if key in nonnegative and value < 0:
+            if control.endswith(("_fraction", "_multiplier")) and value < 0:
                 raise ConfigError(f"Case config {path} {field}.{key} must be non-negative.")
-            if key == "gas_stripping_efficiency" and not 0 <= value <= 1:
+            if control == "gas_stripping_efficiency" and not 0 <= value <= 1:
                 raise ConfigError(f"Case config {path} {field}.{key} must be within [0, 1].")
+        shapes = [key for key in SHAPE_KEYS if key in event]
+        if len(shapes) > 1:
+            raise ConfigError(f"Case config {path} {field} must have only one of {', '.join(shapes)}.")
+        for key in shapes:
+            if _require_number(path, f"{field}.{key}", event[key]) <= 0:
+                raise ConfigError(f"Case config {path} {field}.{key} must be positive.")
+            if not moved:
+                raise ConfigError(f"Case config {path} {field}.{key} needs a control to move.")
+        # The slack absorbs the rounding of the sum, as in 0.1 + 0.2 > 0.3.
+        if "ramp_s" in event and time + event["ramp_s"] > end * (1 + 1e-12):
+            raise ConfigError(f"Case config {path} {field}.ramp_s must end by {limit}.")
+
+
+def _validate_transient_schedule(path: Path, schedule: Any, prefix: str, duration: float) -> None:
+    if not isinstance(schedule, Mapping):
+        raise ConfigError(f"Case config {path} {prefix} must be a mapping.")
+    _reject_unknown_keys(path, schedule, prefix, {"start_s", "period_s", "cycles", "events"})
+    start = _require_number(path, f"{prefix}.start_s", schedule.get("start_s", 0.0))
+    period = _require_number(path, f"{prefix}.period_s", schedule.get("period_s"))
+    cycles = _require_positive_int(path, f"{prefix}.cycles", schedule.get("cycles"))
+    if start < 0:
+        raise ConfigError(f"Case config {path} {prefix}.start_s must be non-negative.")
+    if period <= 0:
+        raise ConfigError(f"Case config {path} {prefix}.period_s must be positive.")
+    if start + cycles * period > duration * (1 + 1e-12):
+        raise ConfigError(f"Case config {path} {prefix} must end by duration_s.")
+    events = schedule.get("events")
+    if not events:
+        raise ConfigError(f"Case config {path} {prefix}.events must not be empty.")
+    # Each event, and each ramp, has to fit into one period: cycles must not overlap.
+    _validate_transient_events(path, events, f"{prefix}.events", period, limit="period_s")
+    if any(event.get("time_s", 0.0) >= period for event in events):
+        raise ConfigError(f"Case config {path} {prefix}.events must start before period_s.")
+
+
+def _require_known_ramp_starts(path: Path, scenario: Mapping[str, Any], prefix: str) -> None:
+    """Only ``gas_stripping_efficiency`` can fail: its nominal value is not known to a scenario."""
+    events = [
+        *(scenario.get("events") or []),
+        *(repeat_schedule(scenario["schedule"]) if "schedule" in scenario else []),
+    ]
+    known = set(NOMINAL_CONTROLS)
+    for event in sorted(events, key=lambda item: item.get("time_s", 0.0)):
+        controls = {EVENT_ALIASES.get(key, key) for key in event if key != "time_s" and key not in SHAPE_KEYS}
+        if event_shape(event) and controls - known:
+            raise ConfigError(
+                f"Case config {path} {prefix} ramps {', '.join(controls - known)} without an earlier event that sets "
+                "the value to start from."
+            )
+        known |= controls
+
+
+def _reject_unknown_keys(path: Path, mapping: Mapping[str, Any], prefix: str, known: set[str]) -> None:
+    unknown = sorted(str(key) for key in mapping.keys() - known)
+    if unknown:
+        raise ConfigError(
+            f"Case config {path} {prefix} has unknown keys: {', '.join(unknown)}. "
+            f"Supported keys: {', '.join(sorted(known))}."
+        )
 
 
 def _validate_finite_numbers(path: Path, value: Any, field: str = "case") -> None:

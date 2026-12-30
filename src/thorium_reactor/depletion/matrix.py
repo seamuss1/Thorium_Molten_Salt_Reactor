@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import scipy.sparse as scipy_sparse
+from scipy.linalg import expm as scipy_dense_expm
 from scipy.sparse.linalg import expm_multiply as scipy_expm_multiply
 
 from thorium_reactor.depletion.chain import DepletionChain, DepletionReaction, load_depletion_chain
@@ -15,10 +18,31 @@ from thorium_reactor.paths import write_npz_with_sidecars
 
 DEPLETION_MATRIX_MODEL = "native_sparse_bateman_depletion_matrix_v1"
 DEPLETION_NPZ_SCHEMA_VERSION = 1
+DENSE_PROPAGATOR_BACKEND = "scipy_dense_expm_propagator"
+SPARSE_ACTION_BACKEND = "scipy_sparse_expm_multiply"
+ZERO_STEP_BACKEND = "none_zero_time_step"
+
+# Forming exp(A dt) costs O(n^3 log ||A dt||_1), while expm_multiply costs O(||A dt||_1) matrix-vector products and
+# barely depends on n. On multi-zone flagship chains (4 threads) one dense evaluation takes less than 20 ms up to
+# n = 210 and ||A dt||_1 = 1e4, and a single step of each method breaks even near n^3 = 7.5e4 ||A dt||_1 or slightly
+# above for n between 500 and 1500. The hard limit bounds memory: a propagator of size 2000 occupies 32 MB.
+DENSE_PROPAGATOR_ALWAYS_SIZE = 200
+DENSE_PROPAGATOR_MAX_SIZE = 2000
+DENSE_PROPAGATOR_BREAK_EVEN = 7.5e4
+PROPAGATOR_CACHE_LIMIT = 4
+# A fissioned atom leaves two products and one lost parent, so the magnitudes in a propagator column add up to at most
+# three. Only a cycle whose branching ratios multiply atoms goes beyond that, and its column total cancels.
+PROPAGATOR_COLUMN_LIMIT = 4.0
 
 
 @dataclass(slots=True)
 class DepletionMatrixResult:
+    """Constant-rate depletion operator.
+
+    ``backend`` names the method that advanced the most recent nonzero step; until then it names the method that a
+    non-stiff step of this size would use.
+    """
+
     matrix: Any
     backend: str
     nuclide_names: list[str]
@@ -26,11 +50,18 @@ class DepletionMatrixResult:
     feed_vector: np.ndarray
     removal_rates: np.ndarray
     shape: tuple[int, int]
-    augmented_matrix: Any = None
+    # Keyed by the content of the scaled operator and its net losses, so a replaced or edited matrix, feed vector or
+    # time step cannot reach a propagator that belongs to different rates.
+    _propagators: dict[bytes, np.ndarray] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
     def size(self) -> int:
         return int(self.shape[0])
+
+    @property
+    def augmented_matrix(self) -> Any:
+        """``[[A, b], [0, 0]]`` as CSR, derived on access so it always matches ``matrix`` and ``feed_vector``."""
+        return _build_augmented_matrix(self.matrix, self.feed_vector)
 
 
 def build_depletion_matrix(
@@ -151,16 +182,14 @@ def build_depletion_matrix(
     matrix = scipy_sparse.csr_matrix((values, (rows, cols)), shape=(size, size), dtype=float)
     matrix.sum_duplicates()
     matrix.eliminate_zeros()
-    augmented = _build_augmented_matrix(matrix, feed)
     return DepletionMatrixResult(
         matrix=matrix,
-        backend="scipy_sparse_expm_multiply",
+        backend=_select_backend(size, 0.0),
         nuclide_names=nuclide_names,
         zone_names=zones,
         feed_vector=feed,
         removal_rates=removals,
         shape=(size, size),
-        augmented_matrix=augmented,
     )
 
 
@@ -178,13 +207,88 @@ def step_depletion(matrix_result: DepletionMatrixResult, inventory: np.ndarray, 
         raise ValueError(f"Inventory vector must have shape {(matrix_result.size,)}.")
     if dt_s == 0.0:
         return start.copy()
-    augmented = matrix_result.augmented_matrix
-    if augmented is None:
-        augmented = _build_augmented_matrix(matrix_result.matrix, matrix_result.feed_vector)
-        matrix_result.augmented_matrix = augmented
-    augmented_start = np.concatenate([start, [1.0]])
-    stepped = scipy_expm_multiply(augmented * float(dt_s), augmented_start)
+    operator, feed_scale, rate_norm = _scaled_operator(matrix_result, float(dt_s))
+    augmented_start = np.concatenate([start, [feed_scale]])
+    backend = _select_backend(matrix_result.size, rate_norm)
+    if backend == DENSE_PROPAGATOR_BACKEND:
+        stepped = _dense_propagator(matrix_result, operator, float(dt_s)) @ augmented_start
+    else:
+        stepped = scipy_expm_multiply(operator, augmented_start)
+    matrix_result.backend = backend
     return np.maximum(np.asarray(stepped[:-1], dtype=float), 0.0)
+
+
+def _select_backend(size: int, rate_norm: float) -> str:
+    if size <= DENSE_PROPAGATOR_ALWAYS_SIZE:
+        return DENSE_PROPAGATOR_BACKEND
+    if size <= DENSE_PROPAGATOR_MAX_SIZE and float(size) ** 3 <= DENSE_PROPAGATOR_BREAK_EVEN * rate_norm:
+        return DENSE_PROPAGATOR_BACKEND
+    return SPARSE_ACTION_BACKEND
+
+
+def _scaled_operator(matrix_result: DepletionMatrixResult, dt_s: float) -> tuple[Any, float, float]:
+    """Return the augmented operator over ``dt_s``, the feed scale, and the 1-norm of ``A dt``.
+
+    Feeds are in atoms/s and exceed the rates by many orders of magnitude. Left unscaled, the feed column sets the
+    operator norm, which multiplies the expm_multiply cost and can leave the dense exponential with no correct digits.
+    Dividing that column by ``s`` and replacing the trailing 1 of the state by ``s`` is an exact similarity transform
+    when ``s`` is a power of two.
+    """
+    operator = matrix_result.augmented_matrix * dt_s
+    column_sums = np.asarray(abs(operator).sum(axis=0), dtype=float).ravel()
+    rate_norm = float(np.max(column_sums[:-1]))
+    feed_norm = float(column_sums[-1])
+    target = max(rate_norm, 1.0)
+    if feed_norm <= target:
+        return operator, 1.0, rate_norm
+    feed_scale = 2.0 ** math.ceil(math.log2(feed_norm / target))
+    operator.data[operator.indices == matrix_result.size] /= feed_scale
+    return operator, feed_scale, rate_norm
+
+
+def _dense_propagator(matrix_result: DepletionMatrixResult, operator: Any, dt_s: float) -> np.ndarray:
+    matrix = matrix_result.matrix.tocsc()
+    # Summed exactly and before multiplying by the time step: rounding here acts as a spurious source or sink, which is
+    # not small next to the decay of a long-lived nuclide.
+    net_loss = np.array([-math.fsum(matrix.data[start:end]) for start, end in pairwise(matrix.indptr)]) * dt_s
+    digest = hashlib.blake2b(digest_size=32)
+    for part in (operator.data, operator.indices, operator.indptr, net_loss):
+        digest.update(part.tobytes())
+    key = digest.digest()
+    cache = matrix_result._propagators
+    propagator = cache.get(key)
+    if propagator is None:
+        propagator = _exponentiate(operator.toarray(), net_loss)
+        while len(cache) >= PROPAGATOR_CACHE_LIMIT:
+            cache.pop(next(iter(cache)))
+        cache[key] = propagator
+    return propagator
+
+
+def _exponentiate(operator: np.ndarray, net_loss: np.ndarray) -> np.ndarray:
+    """Return ``exp(operator)`` for an augmented operator whose inventory columns sum to ``-net_loss``.
+
+    Each squaring doubles the relative error of a nuclide that keeps nearly all its atoms, so plain squaring loses
+    digits in proportion to the stiffness of the fastest nuclide in the system. An extra state collects the net loss,
+    which makes every inventory column of the exact result sum to one, and restoring that sum after each squaring stops
+    the growth. The feed column needs no such correction and its sum would cancel.
+    """
+    size = net_loss.size
+    generator = np.zeros((size + 2, size + 2))
+    generator[:-1, :-1] = operator
+    generator[-1, :size] = net_loss
+    norm = float(np.max(np.sum(np.abs(generator), axis=0)))
+    squarings = math.ceil(math.log2(max(norm, 1.0)))
+    # SciPy does no squaring at a norm of one. Its own squaring must not run: for a triangular operator it rebuilds the
+    # first off-diagonal from a difference of exponentials, which cancels when two adjacent nuclides are long-lived.
+    propagator = scipy_dense_expm(generator * 2.0**-squarings)
+    for _ in range(squarings):
+        propagator = propagator @ propagator
+        inventory_columns = propagator[:, :size]
+        magnitudes = np.sum(np.abs(inventory_columns), axis=0)
+        totals = np.sum(inventory_columns, axis=0)
+        inventory_columns /= np.where(magnitudes <= PROPAGATOR_COLUMN_LIMIT, totals, 1.0)
+    return np.ascontiguousarray(propagator[:-1, :-1])
 
 
 def run_depletion_case(config: Any, bundle: Any, summary: dict[str, Any]) -> dict[str, Any]:
@@ -210,6 +314,8 @@ def run_depletion_case(config: Any, bundle: Any, summary: dict[str, Any]) -> dic
     for step in range(1, steps + 1):
         inventory = step_depletion(matrix_result, inventory, dt_s)
         history_records.append(_history_record(matrix_result, inventory, time_s=step * dt_s, step=step))
+    if dt_s == 0.0:
+        matrix_result.backend = ZERO_STEP_BACKEND
 
     matrix_path = bundle.root / "depletion_matrix.npz"
     _write_matrix_npz(matrix_path, matrix_result)
@@ -412,7 +518,7 @@ def _depletion_array_description(name: str) -> str:
         "indices": "CSR column indices for data",
         "indptr": "CSR row pointer offsets",
         "shape": "matrix shape",
-        "backend": "runtime backend used to assemble and step the matrix",
+        "backend": "method that advanced the inventory over each time step",
         "nuclide_names": "nuclide labels aligned with the flat inventory vector",
         "zone_names": "zone labels aligned with the flat inventory vector",
         "feed_vector": "external feed source term for each flat inventory state",

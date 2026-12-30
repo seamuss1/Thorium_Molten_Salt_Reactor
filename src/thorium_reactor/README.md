@@ -29,10 +29,19 @@ The command entrypoint is [`cli.py`](cli.py). It keeps command dispatch thin and
 | [`bop/steady_state.py`](bop/steady_state.py) | Balance-of-plant closure and electric output estimates |
 | [`physics_core.py`](physics_core.py) | Compact physics metrics used by reports and transients |
 | [`precursors.py`](precursors.py) | Flowing-fuel delayed-neutron precursor model helpers |
-| [`transport/`](transport) | Native structured R-Z SSP-RK3 transport for precursor-like scalar fields |
+| [`transport/`](transport) | Native structured R-Z SSP-RK3 transport for precursor-like scalar fields, on NumPy or tiled on a GPU, and its grid-convergence study |
 | [`depletion/`](depletion) | Native sparse Bateman depletion matrix, YAML/OpenMC chain import, and inventory stepping |
 | [`transient.py`](transient.py) | Single-scenario reduced-order transient proxy |
-| [`transient_sweep.py`](transient_sweep.py) | Vectorized uncertainty ensemble with backend selection |
+| [`transient_sweep.py`](transient_sweep.py) | Uncertainty ensemble: scenario setup, reference integrator, payload and health checks |
+| [`time_grid.py`](time_grid.py), [`history.py`](history.py) | Time steps, events and ramps; which steps of a long run are recorded |
+| [`ensemble_kernel.py`](ensemble_kernel.py) | The ensemble model as array operations, for NumPy and PyTorch |
+| [`trajectory_engine.py`](trajectory_engine.py), [`kernels/`](kernels) | The same model as OpenCL kernels that integrate whole trajectories, and exact statistics on the device |
+| [`cavity/`](cavity) | Flow, temperature, precursors and neutron groups coupled in every cell of a box, with its own cases, multigrid and split over several GPUs |
+| [`opencl_device.py`](opencl_device.py) | Finding GPUs, compiling kernels, and keeping dispatches short |
+| [`sensitivity.py`](sensitivity.py) | Sobol sensitivity analysis of a scenario's outcomes |
+| [`scenario_map.py`](scenario_map.py) | Outcome distributions over a grid of event values |
+| [`ensemble_sampling.py`](ensemble_sampling.py) | Array draws from the `random.Random` normal stream |
+| [`accelerators.py`](accelerators.py) | Array backends, device selection and memory budget |
 | [`economics/`](economics) | Finance, schedule, cash-flow, and cost-breakdown outputs |
 | [`benchmarking.py`](benchmarking.py) | Benchmark residuals, traceability, and Docker/OpenMC benchmark helpers |
 | [`qa.py`](qa.py) | Load and validate QA requirement records and the requirements traceability matrix |

@@ -32,13 +32,21 @@ dev = [
   "httpx>=0.27",
   "mypy>=1.11",
   "pytest>=8.0",
+  # Runs the OpenCL kernels on the CPU, so that CI can test them without a GPU.
+  "pyopencl[pocl]>=2024.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
   "pytest-cov>=5.0",
   "ruff>=0.6",
 ]
 openmc = [
   "openmc>=0.14; platform_system != 'Windows'"
 ]
+gpu = [
+  "pyopencl>=2024.1"
+]
 gpu-intel = [
+  "torch>=2.7"
+]
+gpu-nvidia = [
   "torch>=2.7"
 ]
 # Blender headless rendering path in geometry.exporters. Not installable from
@@ -57,6 +65,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
+"thorium_reactor" = ["kernels/*.cl"]
 "thorium_reactor.economics" = ["*.yaml"]
 
 [tool.pytest.ini_options]

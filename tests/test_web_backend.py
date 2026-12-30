@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from thorium_reactor.accelerators import GPU_EFFICIENT_SAMPLE_FLOOR
+from thorium_reactor.accelerators import GPU_EFFICIENT_SAMPLE_FLOOR, MULTI_DEVICE_SAMPLE_FLOOR
 from thorium_reactor.paths import create_result_bundle
 from thorium_reactor.transient_sweep import MAX_TRANSIENT_SWEEP_SAMPLES
 from thorium_reactor.web.app import create_app
@@ -316,11 +316,9 @@ def test_web_transient_sweep_samples_are_bounded() -> None:
 def test_web_transient_sweep_allows_gpu_efficient_ensembles() -> None:
     """The browser must be able to reach the regime the accelerator exists for.
 
-    The old ceiling was 65,536 -- exactly the size at which GPU offload has not
-    yet amortized its per-step overhead -- so a browser sweep could never ask
-    for an ensemble where the device is worth using.
+    The old ceiling was 65,536, too small to keep one GPU busy, let alone two.
     """
-    assert MAX_TRANSIENT_SWEEP_SAMPLES > GPU_EFFICIENT_SAMPLE_FLOOR
+    assert MAX_TRANSIENT_SWEEP_SAMPLES >= 4 * MULTI_DEVICE_SAMPLE_FLOOR
     draft = SimulationDraft(case_name="example_pin", sweep_samples=GPU_EFFICIENT_SAMPLE_FLOOR)
 
     assert draft.sweep_samples == GPU_EFFICIENT_SAMPLE_FLOOR

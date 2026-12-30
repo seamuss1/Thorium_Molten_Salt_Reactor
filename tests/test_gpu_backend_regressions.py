@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import build_minimal_summary
+from conftest import build_minimal_summary, usable_gpu
 
 from thorium_reactor import accelerators
 from thorium_reactor.accelerators import (
@@ -42,15 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 IMMERSED_POOL = REPO_ROOT / "configs" / "cases" / "immersed_pool_reference" / "case.yaml"
 
 
-def _xpu_available() -> bool:
-    try:
-        create_array_backend("torch-xpu", dtype="float32", seed=1)
-    except Exception:
-        return False
-    return True
-
-
-requires_xpu = pytest.mark.skipif(not _xpu_available(), reason="no Intel XPU device available")
+requires_gpu = pytest.mark.skipif(usable_gpu() is None, reason="no GPU with float64")
 hardware = pytest.mark.hardware
 
 
@@ -138,8 +130,8 @@ def test_python_backend_selection_reports_float64() -> None:
 def test_undersized_ensembles_are_flagged_in_the_selection_reason() -> None:
     selection = resolve_runtime_backend("auto", samples=1024)
 
-    if selection.selected == "torch-xpu":
-        assert "floor" in selection.reason
+    assert selection.selected == "numpy"
+    assert "floor" in selection.reason
 
 
 # --------------------------------------------------------------------------
@@ -282,6 +274,128 @@ def test_summary_records_the_device_and_precision() -> None:
     assert summary["dtype"] == "float32"
 
 
+def test_sweep_provenance_names_what_the_sweep_ran_on() -> None:
+    """The bundle's runtime record predates the sweep and always says host-cpu."""
+    config = load_case_config(IMMERSED_POOL)
+    recorded = {"runtime": {"backend": {"device": "host-cpu"}}}
+
+    payload = build_transient_sweep_payload(
+        config, build_minimal_summary(), samples=32, backend="numpy", dtype="float64", provenance=recorded
+    )
+
+    assert payload["provenance"]["runtime"] == recorded["runtime"]
+    assert payload["provenance"]["execution"] == {
+        "backend": "numpy",
+        "dtype": "float64",
+        "devices": [{"index": 0, "name": "cpu", "samples": 32}],
+    }
+
+
+def test_stage_manifest_records_the_accelerator(tmp_path: Path) -> None:
+    from thorium_reactor.cli import _finish_cli_stage
+
+    bundle = create_result_bundle(tmp_path, "case", "run")
+    for stage, device in (("transient-sweep", "Arc"), ("transient-sweep", "cpu"), ("report", "Arc")):
+        summary = {"transient_sweep": {"device": device}, "transport_solver": {"device": "Arc"}}
+        _finish_cli_stage(bundle, stage, [stage, "case"], "2026-01-01T00:00:00Z", {}, {}, summary=summary)
+
+    stages = json.loads((bundle.root / "stage_manifest.json").read_text(encoding="utf-8"))["stages"]
+    assert [record["device"] for record in stages] == ["Arc", "host-cpu", "host-cpu"]
+
+
+def test_failed_gpu_stage_is_not_recorded_as_a_cpu_run(tmp_path: Path) -> None:
+    """A lost card is what the manifest has to help diagnose."""
+    from thorium_reactor.cli import _finish_cli_stage
+
+    bundle = create_result_bundle(tmp_path, "case", "run")
+    _finish_cli_stage(
+        bundle, "transient-sweep", ["transient-sweep", "case"], "2026-01-01T00:00:00Z", {}, {}, status="failed"
+    )
+
+    (stage,) = json.loads((bundle.root / "stage_manifest.json").read_text(encoding="utf-8"))["stages"]
+    assert (stage["status"], stage["device"]) == ("failed", "unknown")
+
+
+@pytest.mark.parametrize("backend", ["numpy", "python", "torch-cpu"])
+def test_cli_refuses_several_devices_on_a_cpu_backend(backend: str, capsys) -> None:
+    from thorium_reactor.cli import main
+
+    with pytest.raises(SystemExit) as refused:
+        main(["transient-sweep", "immersed_pool_reference", "--backend", backend, "--devices", "2"])
+    assert refused.value.code == 2
+    assert "runs on the CPU only" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("backend", ["numpy", "python"])
+def test_several_devices_on_a_cpu_backend_are_refused_by_the_library_too(backend: str) -> None:
+    with pytest.raises(BackendUnavailable, match="runs on the CPU only"):
+        build_transient_sweep_payload(
+            load_case_config(IMMERSED_POOL), build_minimal_summary(), samples=32, backend=backend, devices=2
+        )
+
+
+def test_asking_for_several_devices_asks_for_gpus_at_any_size(monkeypatch) -> None:
+    """With auto, a small ensemble would otherwise resolve to NumPy and blame its one CPU."""
+    import thorium_reactor.accelerators as accelerators
+    import thorium_reactor.transient_sweep as module
+
+    requested = []
+    monkeypatch.setattr(accelerators, "find_gpu_backend", lambda **_: ("torch-cuda", ""))
+
+    def record(backend_name, **_):
+        requested.append(backend_name)
+        raise BackendUnavailable("stop here")
+
+    monkeypatch.setattr(module, "resolve_runtime_backend", record)
+    with pytest.raises(BackendUnavailable):
+        build_transient_sweep_payload(
+            load_case_config(IMMERSED_POOL), build_minimal_summary(), samples=32, backend="auto", devices=2
+        )
+    assert requested == ["torch-cuda"]
+
+
+def test_several_devices_without_any_gpu_name_what_is_missing(monkeypatch) -> None:
+    import thorium_reactor.accelerators as accelerators
+
+    monkeypatch.setattr(accelerators, "find_gpu_backend", lambda **_: (None, "torch-xpu unavailable (no driver)"))
+    with pytest.raises(BackendUnavailable, match="no GPU can be used.*no driver"):
+        build_transient_sweep_payload(
+            load_case_config(IMMERSED_POOL), build_minimal_summary(), samples=32, backend="auto", devices=2
+        )
+
+
+def test_cli_passes_devices_on_and_reports_an_unavailable_gpu_plainly(tmp_path: Path, monkeypatch, capsys) -> None:
+    import shutil
+
+    import thorium_reactor.transient_sweep as module
+    from thorium_reactor.cli import main
+
+    shutil.copytree(REPO_ROOT / "configs", tmp_path / "configs")
+    seen = {}
+
+    def unavailable(*_, **keywords):
+        seen.update(keywords)
+        raise BackendUnavailable("2 devices requested, but only one is visible.")
+
+    monkeypatch.setattr("thorium_reactor.cli.run_case", lambda *args, **kwargs: {})
+    monkeypatch.setattr(module, "run_transient_sweep_case", unavailable)
+    status = main(["--repo-root", str(tmp_path), "transient-sweep", "immersed_pool_reference", "--devices", "2"])
+
+    assert (status, seen["devices"]) == (1, 2)
+    assert "only one is visible" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "two", "1.5", ""])
+def test_cli_refuses_an_invalid_device_count(value: str, capsys) -> None:
+    from thorium_reactor.cli import build_parser
+
+    assert build_parser().parse_args(["transient-sweep", "case", "--devices", "2"]).devices == 2
+    with pytest.raises(SystemExit) as refused:
+        build_parser().parse_args(["transient-sweep", "case", f"--devices={value}"])
+    assert refused.value.code == 2
+    assert "neither 'auto' nor a positive number" in capsys.readouterr().err
+
+
 def test_transient_sweep_sidecar_accepts_a_real_payload() -> None:
     payload = _sweep("numpy")
 
@@ -318,12 +432,22 @@ def test_state_estimate_scales_with_samples_and_precision() -> None:
     assert wide == 2 * small
 
 
-@requires_xpu
+@pytest.mark.parametrize(
+    ("loop_segments", "samples", "measured_peak"), [(3, 1_000_000, 694_157_312), (4, 524_288, 435_864_064)]
+)
+def test_state_estimate_covers_the_peak_measured_on_a_b70(loop_segments: int, samples: int, measured_peak: int) -> None:
+    """The estimate was once 2.6 times too low, so the budget check let through runs that could not fit."""
+    estimate = estimate_state_bytes(samples=samples, dtype="float32", groups=6, loop_segments=loop_segments)
+
+    assert measured_peak <= estimate <= 1.2 * measured_peak
+
+
+@requires_gpu
 @hardware
 def test_oversized_ensemble_is_refused_before_integrating() -> None:
     from thorium_reactor.accelerators import check_memory_budget
 
-    backend = create_array_backend("torch-xpu", dtype="float32", seed=1)
+    backend = create_array_backend(usable_gpu(), dtype="float32", seed=1)
     with pytest.raises(BackendUnavailable, match="device memory"):
         check_memory_budget(backend, samples=2_000_000_000, dtype="float32", groups=6, loop_segments=4)
 
@@ -333,21 +457,21 @@ def test_oversized_ensemble_is_refused_before_integrating() -> None:
 # --------------------------------------------------------------------------
 
 
-@requires_xpu
+@requires_gpu
 @hardware
-def test_xpu_matches_numpy_on_the_same_ensemble() -> None:
+def test_gpu_matches_numpy_on_the_same_ensemble() -> None:
     cpu = _sweep("numpy", dtype="float32", samples=256)
-    gpu = _sweep("torch-xpu", dtype="float32", samples=256)
+    gpu = _sweep(usable_gpu(), dtype="float32", samples=256)
 
-    assert gpu["backend"] == "torch-xpu"
+    assert gpu["backend"] == usable_gpu()
     for key in ("peak_power_fraction_p95", "peak_fuel_temperature_c_p95", "final_power_fraction_p50"):
         assert gpu["metrics"][key] == pytest.approx(cpu["metrics"][key], rel=1.0e-5)
 
 
-@requires_xpu
+@requires_gpu
 @hardware
-def test_xpu_run_records_its_device_and_peak_memory() -> None:
-    payload = _sweep("torch-xpu", dtype="float32", samples=256)
+def test_gpu_run_records_its_device_and_peak_memory() -> None:
+    payload = _sweep(usable_gpu(), dtype="float32", samples=256)
 
     assert payload["backend_report"]["details"]["device"]
     assert payload["backend_report"]["available"] is True
@@ -471,37 +595,33 @@ def test_missing_status_file_reads_as_empty(tmp_path: Path) -> None:
     assert read_status_payload(tmp_path) == {}
 
 
-@pytest.mark.hardware
-@requires_xpu
-def test_clamp_shortcut_preserves_nan_semantics() -> None:
+@pytest.mark.parametrize("device", ["torch-cpu", pytest.param("gpu", marks=[pytest.mark.hardware, requires_gpu])])
+def test_clamp_shortcut_preserves_nan_semantics(device: str) -> None:
     """clamp(x, min=nan) leaves x alone; maximum(x, nan) propagates nan.
 
     The scalar fast path must not silently swallow a corrupt threshold.
     """
-    import torch
-
-    backend = create_array_backend("torch-xpu", dtype="float32", seed=1)
+    pytest.importorskip("torch")
+    backend = create_array_backend(usable_gpu() if device == "gpu" else device, dtype="float32", seed=1)
     values = backend.asarray([1.0, 2.0, 3.0])
+    corrupt, clamped = backend.to_host([backend.maximum(values, float("nan")), backend.maximum(values, 2.0)])
 
-    assert torch.isnan(backend.maximum(values, float("nan"))).all()
-    assert torch.isnan(backend.minimum(values, float("nan"))).all()
+    assert all(value != value for value in corrupt)
     # A finite bound still takes the cheap path and behaves like maximum.
-    assert backend.to_host_list(backend.maximum(values, 2.0)) == [2.0, 2.0, 3.0]
-    assert backend.to_host_list(backend.minimum(values, 2.0)) == [1.0, 2.0, 2.0]
+    assert clamped.tolist() == [2.0, 2.0, 3.0]
 
 
-@pytest.mark.hardware
-@requires_xpu
-def test_half_precision_percentiles_do_not_raise() -> None:
-    """float16/bfloat16 are advertised dtypes; torch.quantile rejects them."""
-    for dtype in ("float16", "bfloat16"):
-        backend = create_array_backend("torch-xpu", dtype=dtype, seed=1)
-        values = backend.asarray([float(index) for index in range(256)])
+@pytest.mark.parametrize("device", ["torch-cpu", pytest.param("gpu", marks=[pytest.mark.hardware, requires_gpu])])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_half_precision_order_statistics_do_not_raise(device: str, dtype: str) -> None:
+    """Half precisions are advertised dtypes, but not every device can sort them."""
+    pytest.importorskip("torch")
+    backend = create_array_backend(usable_gpu() if device == "gpu" else device, dtype=dtype, seed=1)
+    (ranked,) = backend.to_host(
+        [backend.order_statistics([backend.asarray([float(255 - index) for index in range(256)])], (0, 128, 255))]
+    )
 
-        bands = backend.percentiles(values, (0.05, 0.5, 0.95))
-
-        assert len(bands) == 3
-        assert bands[0] <= bands[1] <= bands[2]
+    assert ranked.tolist() == [[0.0, 128.0, 255.0]]
 
 
 def test_memory_budget_uses_the_segments_the_integrator_allocates() -> None:
